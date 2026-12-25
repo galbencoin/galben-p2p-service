@@ -5,15 +5,15 @@ go 1.27.4
 require (
 	filippo.io/bigmod v0.1.1-0.20260103110540-f8a47775ebe5 // indirect
 	filippo.io/keygen v1.0.0 // indirect
-	galben.org/node/internal/chain v0.0.0-20261225221746-a8fd74def84a // indirect
-	galben.org/node/internal/mempool v0.0.0-20261225221746-14b6c793d046 // indirect
-	galben.org/node/internal/p2p/peers v0.0.0-20261225221746-7c16530e3bb5 // indirect
-	galben.org/node/internal/poas/asr v0.0.0-20261225221746-2249f3c34341 // indirect
+	galben.org/node/internal/chain v0.0.0-20261225223405-b1fcb6b17e51 // indirect
+	galben.org/node/internal/mempool v0.0.0-20261225223734-88ab69c9a6b3 // indirect
+	galben.org/node/internal/p2p/peers v0.0.0-20261225223830-bc1dcae1fd4c // indirect
+	galben.org/node/internal/poas/asr v0.0.0-20261225223135-c29e53403f8f // indirect
 	galben.org/node/internal/poas/pos v0.0.0-20261225222059-fe41814ba6f7 // indirect
 	galben.org/node/internal/poas/pow v0.0.0-20261225222104-b4a3a846172f // indirect
-	galben.org/node/internal/state v0.0.0-20261225221746-071fc824a4e6 // indirect
+	galben.org/node/internal/state v0.0.0-20261225223135-195cbc231837 // indirect
 	galben.org/node/internal/storage v0.0.0-20261225221746-9b455d61cb7f // indirect
-	galben.org/node/internal/storage/blockfile v0.0.0-20261225221746-cdedbfe85279 // indirect
+	galben.org/node/internal/storage/blockfile v0.0.0-20261225223135-cabc5f525740 // indirect
 	galben.org/node/internal/storage/memory v0.0.0-20261225222117-0c6affb1cfba // indirect
 	github.com/DataDog/zstd v1.5.7 // indirect
 	github.com/RaduBerinde/axisds v0.1.0 // indirect
@@ -103,10 +103,8 @@ require (
 	github.com/pion/srtp/v3 v3.1.3 // indirect
 	github.com/pion/stun/v3 v3.1.7 // indirect
 	github.com/pion/stun/v4 v4.0.1 // indirect
-	github.com/pion/transport/v3 v3.1.1 // indirect
 	github.com/pion/transport/v4 v4.1.3 // indirect
 	github.com/pion/transport/v5 v5.1.7 // indirect
-	github.com/pion/turn/v4 v4.1.4 // indirect
 	github.com/pion/turn/v5 v5.1.5 // indirect
 	github.com/pion/webrtc/v4 v4.2.30 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
@@ -148,24 +146,24 @@ require (
 )
 
 require (
-	galben.org/node/internal/block v0.0.0-20261225221746-9a2be433c166
-	galben.org/node/internal/config v0.0.0-20261225221746-3e0725a92146
+	galben.org/node/internal/block v0.0.0-20261225223358-8e79414f1a23
+	galben.org/node/internal/config v0.0.0-20261225223414-16a0c6634647
 	galben.org/node/internal/crypto v0.0.0-20261225221746-7ec201881ac6
-	galben.org/node/internal/genesis v0.0.0-20261225221746-66396ac117ff
-	galben.org/node/internal/identity v0.0.0-20261225222027-f69655024730
-	galben.org/node/internal/ledger v0.0.0-20261225221746-b6c80fade138
-	galben.org/node/internal/mining v0.0.0-20261225221746-a6f52e132042
+	galben.org/node/internal/genesis v0.0.0-20261225223420-66619fab4c09
+	galben.org/node/internal/identity v0.0.0-20261225223424-ca682a95ada4
+	galben.org/node/internal/ledger v0.0.0-20261225223726-d45b75f78e8f
+	galben.org/node/internal/mining v0.0.0-20261225223740-a7150956df26
 	galben.org/node/internal/monetary v0.0.0-20261225221746-9c14a0357753
-	galben.org/node/internal/p2p v0.0.0-20261225221746-8ef6f3883358
-	galben.org/node/internal/p2p/compact v0.0.0-20261225221746-b801d4c01f2f
-	galben.org/node/internal/p2p/discovery v0.0.0-20261225221746-839cd1621ecd
-	galben.org/node/internal/p2p/gossip v0.0.0-20261225221746-973dd025c184
-	galben.org/node/internal/p2p/sync v0.0.0-20261225221746-07535dbb6238
-	galben.org/node/internal/p2p/transport v0.0.0-20261225221746-d52aa66eff17
-	galben.org/node/internal/protocol v0.0.0-20261225221746-1976f23224a2
-	galben.org/node/internal/storage/disk v0.0.0-20261225221746-9a3fa2b28d44
-	galben.org/node/internal/transaction v0.0.0-20261225221746-5dd783c05885
-	galben.org/node/internal/validation v0.0.0-20261225221746-d787f2d83ff0
+	galben.org/node/internal/p2p v0.0.0-20261225223746-7a36baec9ce2
+	galben.org/node/internal/p2p/compact v0.0.0-20261225223751-4dcb690a8f4a
+	galben.org/node/internal/p2p/discovery v0.0.0-20261225223813-63a9cf44940e
+	galben.org/node/internal/p2p/gossip v0.0.0-20261225223822-5ca506187ce7
+	galben.org/node/internal/p2p/sync v0.0.0-20261225223135-bddd738f02ee
+	galben.org/node/internal/p2p/transport v0.0.0-20261225223135-d97ec28e6f83
+	galben.org/node/internal/protocol v0.0.0-20261225223135-e2179a404bc5
+	galben.org/node/internal/storage/disk v0.0.0-20261225223135-b813950134e6
+	galben.org/node/internal/transaction v0.0.0-20261225223135-7790728259c2
+	galben.org/node/internal/validation v0.0.0-20261225223135-d1c8afaf2172
 	github.com/libp2p/go-libp2p v0.55.0
 	github.com/multiformats/go-multiaddr v0.16.1
 	golang.org/x/time v0.16.0
