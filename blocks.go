@@ -12,16 +12,20 @@ import (
 	"galben.org/node/internal/p2p"
 	"galben.org/node/internal/p2p/compact"
 	"galben.org/node/internal/p2p/gossip"
+	"galben.org/node/internal/p2p/transport"
 	"galben.org/node/internal/protocol"
+	"galben.org/node/internal/storage/disk"
 	"galben.org/node/internal/transaction"
 	"galben.org/node/internal/validation"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
 var ErrNoSource = errors.New("no connected block source")
+var ErrBodyUnavailable = errors.New("requested body unavailable at peer")
 
 type frame struct {
 	raw     []byte
+	decoded *disk.Frame
 	release func()
 }
 
@@ -38,14 +42,113 @@ func (s *Service) sources(first peer.ID) []peer.ID {
 	return ids
 }
 
-// The ledger holds the permit until validation or reinsertion finishes.
-func (s *Service) fetch(id p2p.Hash) ([]byte, func(), error) {
-	log := &sourceLog{seen: make(map[peer.ID]bool)}
-	f, e := s.full(context.WithValue(s.ctx, sourceKey{}, log), id, s.sources(""))
-	if e != nil {
-		return nil, nil, &fetchError{e, log.ids}
+type historyTurn struct {
+	last peer.ID
+	at   time.Time
+}
+
+func (s *Service) clearHistory(id p2p.Hash) {
+	s.mu.Lock()
+	delete(s.history, id)
+	s.mu.Unlock()
+}
+
+// Earliest describes a contiguous suffix. Peers outside it can still
+// supply isolated bodies, so keep them in the same rotation.
+func historySources(list []remote, height uint64, known bool, turn historyTurn) []peer.ID {
+	var fresh, preferred, fallback []peer.ID
+	for _, r := range list {
+		if !known || r.status.Earliest <= height && height <= r.status.Height {
+			if !turn.at.IsZero() && r.changed.After(turn.at) && r.id != turn.last {
+				fresh = append(fresh, r.id)
+			} else {
+				preferred = append(preferred, r.id)
+			}
+		} else {
+			fallback = append(fallback, r.id)
+		}
 	}
-	return f.raw, f.release, nil
+	ids := append(preferred, fallback...)
+	for i, id := range ids {
+		if id == turn.last {
+			ids = append(ids[i+1:], ids[:i+1]...)
+			break
+		}
+	}
+	return append(fresh, ids...)
+}
+
+// Reserve the round before releasing the lock so concurrent requests for
+// the same dependency also advance. Abandoned dependencies expire.
+func (s *Service) historyRound(id p2p.Hash, height uint64, known bool) []peer.ID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.ctx.Err() != nil || len(s.peers) == 0 {
+		return nil
+	}
+	now := time.Now()
+	list := s.rankedLocked(true)
+	if s.history == nil {
+		s.history = make(map[p2p.Hash]historyTurn)
+	}
+	turn := s.history[id]
+	if now.Sub(turn.at) >= tipLifetime {
+		turn = historyTurn{}
+	}
+	ids := historySources(list, height, known, turn)
+	ids = ids[:min(len(ids), s.cfg.MaxRequestRetries+1)]
+	const maxHistoryTurns = 4096
+	if _, exists := s.history[id]; !exists && len(s.history) >= maxHistoryTurns {
+		var oldest p2p.Hash
+		var first time.Time
+		for hash, t := range s.history {
+			if now.Sub(t.at) >= tipLifetime {
+				delete(s.history, hash)
+			} else if first.IsZero() || t.at.Before(first) {
+				oldest, first = hash, t.at
+			}
+		}
+		if len(s.history) >= maxHistoryTurns {
+			delete(s.history, oldest)
+		}
+	}
+	s.history[id] = historyTurn{ids[len(ids)-1], now}
+	return ids
+}
+
+type blockRequester func(context.Context, peer.ID, byte, []byte) ([]byte, func(), error)
+
+// The ledger holds the permit until validation or reinsertion finishes.
+func (s *Service) fetch(id p2p.Hash, height uint64, known bool) ([]byte, func(), error) {
+	return s.fetchHistory(id, height, known, s.blockRequest)
+}
+
+func (s *Service) fetchHistory(id p2p.Hash, height uint64, known bool, request blockRequester) ([]byte, func(), error) {
+	ids := s.historyRound(id, height, known)
+	var failure error
+	for i, src := range ids {
+		f, err := s.downloadBlock(s.ctx, id, src, request)
+		if err == nil {
+			s.clearHistory(id)
+			return f.raw, f.release, nil
+		}
+		if s.ctx.Err() != nil {
+			s.clearHistory(id)
+			return nil, nil, &fetchError{s.ctx.Err(), ids[:i+1]}
+		}
+		if errors.Is(err, transport.RemoteError(p2p.ErrorNotFound)) {
+			err = errors.Join(ErrBodyUnavailable, err)
+		}
+		failure = errors.Join(failure, err)
+	}
+	if len(ids) == 0 {
+		failure = ErrNoSource
+		if s.ctx.Err() != nil {
+			s.clearHistory(id)
+			failure = s.ctx.Err()
+		}
+	}
+	return nil, nil, &fetchError{failure, ids}
 }
 
 type fetchError struct {
@@ -88,31 +191,48 @@ func (s *Service) full(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame, 
 	}
 	var last error
 	for i := 0; i <= s.cfg.MaxRequestRetries && ctx.Err() == nil; i++ {
-		src := ids[i%len(ids)]
-		select {
-		case s.downloads <- struct{}{}:
-		case <-ctx.Done():
-			return frame{}, ctx.Err()
+		f, err := s.downloadBlock(ctx, id, ids[i%len(ids)], s.blockRequest)
+		if err == nil {
+			return f, nil
 		}
-		raw, free, e := s.blockRequest(ctx, src, p2p.MessageGetBlock, id[:])
-		<-s.downloads
-		if e != nil {
-			last = e
-			continue
-		}
-		var b block.Block
-		if b.UnmarshalBinary(raw) == nil && b.Hash == id && b.CheckHash() == nil && (b.Header.Height == 0) == (id == s.net.GenesisBlockHash) {
-			return frame{raw, free}, nil
-		}
-		free()
-		last = p2p.ErrInvalid
-		s.host.Fault(src, 50)
+		last = err
 	}
 	if ctx.Err() != nil {
 		return frame{}, ctx.Err()
 	}
 	return frame{}, last
 }
+
+func (s *Service) downloadBlock(ctx context.Context, id p2p.Hash, src peer.ID, request blockRequester) (frame, error) {
+	select {
+	case s.downloads <- struct{}{}:
+	case <-ctx.Done():
+		return frame{}, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-s.downloads
+		return frame{}, err
+	}
+	raw, free, err := request(ctx, src, p2p.MessageGetBlock, id[:])
+	<-s.downloads
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		if free != nil {
+			free()
+		}
+		return frame{}, err
+	}
+	decoded, err := disk.DecodeFrame(raw)
+	if err == nil && decoded.Hash() == id && decoded.CheckHash() == nil && (decoded.Header().Height == 0) == (id == s.net.GenesisBlockHash) {
+		return frame{raw: raw, decoded: decoded, release: free}, nil
+	}
+	free()
+	s.host.Fault(src, 50)
+	return frame{}, p2p.ErrInvalid
+}
+
 func (s *Service) precheck(b *block.Block) bool {
 	h := &b.Header
 	return (h.Height != 1 || h.PreviousBlockHash == s.net.GenesisBlockHash) && b.CheckPreliminaryPoW(s.net.Consensus) == nil && identity.Verify(h.PublicKey, append(s.net.ChainID[:], b.Hash[:]...), identity.BlockContext, b.Signature) == nil
@@ -216,7 +336,7 @@ func (s *Service) reconstruct(ctx context.Context, c *compact.Candidate, ids []p
 				}
 			}
 			if e == nil {
-				return frame{raw, release}, nil
+				return frame{raw: raw, release: release}, nil
 			}
 		}
 		c.Parts = nil
@@ -251,8 +371,9 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 	}
 	defer release()
 	if k == p2p.MessageTx {
-		ok, _ := s.admit(b, nil)
-		return ok
+		// The gossip validator accepts only a relay decision.
+		ok, err := s.admit(b, nil)
+		return err == nil && ok
 	}
 	ctx, cancel := context.WithTimeout(ctx, p2p.BlockReconstructionTimeout*time.Second)
 	defer cancel()

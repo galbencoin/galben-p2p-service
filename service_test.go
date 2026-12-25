@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"galben.org/node/internal/block"
@@ -16,11 +18,14 @@ import (
 	"galben.org/node/internal/crypto"
 	"galben.org/node/internal/genesis"
 	"galben.org/node/internal/identity"
+	"galben.org/node/internal/ledger"
 	"galben.org/node/internal/mining"
 	"galben.org/node/internal/monetary"
 	"galben.org/node/internal/p2p"
 	"galben.org/node/internal/p2p/compact"
+	"galben.org/node/internal/p2p/transport"
 	"galben.org/node/internal/protocol"
+	"galben.org/node/internal/storage/disk"
 	"galben.org/node/internal/transaction"
 	"galben.org/node/internal/validation"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -33,7 +38,7 @@ func must[T any](v T, e error) T {
 	}
 	return v
 }
-func node(t *testing.T, g *block.Block, now *atomic.Uint64) *Service {
+func node(t testing.TB, g *block.Block, now *atomic.Uint64) *Service {
 	t.Helper()
 	l := must(net.Listen("tcp4", "127.0.0.1:0"))
 	port := l.Addr().(*net.TCPAddr).Port
@@ -76,7 +81,7 @@ func waitFor(t *testing.T, what string, f func() bool) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
-func mine(t *testing.T, s *Service, k *identity.PrivateKey) []byte {
+func mine(t testing.TB, s *Service, k *identity.PrivateKey) []byte {
 	j := must(s.Ledger.Build(k.PublicKey(), identity.Address{12}, nil))
 	p := j.Challenge()
 	var n mining.Nonce
@@ -200,14 +205,22 @@ func TestExplicitRelayRetry(t *testing.T) {
 		}
 		return nil
 	}
-	if !errors.Is(s.broadcast(wd, publish), failed) {
-		t.Fatal("hidden failure")
+	id := must(ctx.Hash(wd))
+	raw := must(transaction.Marshal(wd))
+	if err := s.broadcast(wd, publish); !errors.Is(err, failed) || !errors.Is(err, ErrRelayDeferred) {
+		t.Fatal("hidden failure", err)
+	}
+	if !errors.Is(s.MaintenanceError(), failed) || !bytes.Equal(s.Ledger.PoolRaw(id), raw) {
+		t.Fatal("lost relay failure or local transaction")
 	}
 	if ok, err := s.admit(must(transaction.Marshal(wd)), nil); ok || err != nil {
 		t.Fatal("remote duplicate")
 	}
 	if err := s.broadcast(wd, publish); err != nil || calls != 2 {
 		t.Fatal(err, calls)
+	}
+	if ids := s.Ledger.PoolPage(nil); len(ids) != 1 || ids[0] != id || errors.Is(s.MaintenanceError(), failed) {
+		t.Fatal("retry changed admission or retained the error")
 	}
 }
 
@@ -384,5 +397,652 @@ func TestPartialCoverage(t *testing.T) {
 	s.synchronize()
 	if s.State() != Offline || len(s.TipProgress()) != 0 || s.Progress().Err != nil {
 		t.Fatal("stale offline state")
+	}
+}
+
+func TestHistoryFifthSource(t *testing.T) {
+	g := must(genesis.CreateGenesisBlock(block.ChainID{1}, 0, must(identity.GenerateKey())))
+	raw := must(g.MarshalBinary())
+	s := &Service{ctx: context.Background(), downloads: make(chan struct{}, 1), peers: make(map[peer.ID]remote)}
+	s.net = must(protocol.NewTestNetwork(block.ChainID{1}, g.Hash))
+	s.cfg.MaxRequestRetries = 3
+	ids := []peer.ID{"a", "b", "c", "d", "e"}
+	for i, id := range ids {
+		s.peers[id] = remote{id: id, latency: time.Duration(i)}
+	}
+	var tried []peer.ID
+	held := 0
+	request := func(ctx context.Context, src peer.ID, kind byte, payload []byte) ([]byte, func(), error) {
+		if kind != p2p.MessageGetBlock || !bytes.Equal(payload, g.Hash[:]) || len(s.downloads) != 1 {
+			t.Fatal("wrong request or missing download slot")
+		}
+		tried = append(tried, src)
+		if src != ids[4] {
+			return nil, nil, transport.RemoteError(p2p.ErrorNotFound)
+		}
+		held++
+		return raw, func() { held-- }, nil
+	}
+	_, _, err := s.fetchHistory(g.Hash, 0, true, request)
+	var failed *fetchError
+	if !errors.Is(err, ErrBodyUnavailable) || !errors.As(err, &failed) || len(failed.sources) != 4 || len(tried) != 4 {
+		t.Fatal("wrong first round", tried, err)
+	}
+	for i, src := range tried {
+		if src != ids[i] || failed.sources[i] != src {
+			t.Fatal("repeated or skipped source", tried)
+		}
+	}
+	if other := s.historyRound(p2p.Hash{99}, 0, false); other[0] != ids[0] {
+		t.Fatal("unrelated dependency advanced")
+	}
+	got, release, err := s.fetchHistory(g.Hash, 0, true, request)
+	if err != nil || !bytes.Equal(got, raw) || len(tried) != 5 || tried[4] != ids[4] || held != 1 {
+		t.Fatal("fifth source not reached", tried, err)
+	}
+	release()
+	if _, ok := s.history[g.Hash]; ok || held != 0 || len(s.downloads) != 0 {
+		t.Fatal("resolved dependency retained resources")
+	}
+}
+
+func TestHistoryCoverage(t *testing.T) {
+	list := []remote{
+		{id: "isolated", status: p2p.Status{Earliest: 11, Height: 20}},
+		{id: "short", status: p2p.Status{Height: 9}},
+		{id: "lower", status: p2p.Status{Earliest: 10, Height: 20}},
+		{id: "upper", status: p2p.Status{Height: 10}},
+	}
+	got := historySources(list, 10, true, historyTurn{})
+	if len(got) != 4 || got[0] != "lower" || got[1] != "upper" || got[2] != "isolated" || got[3] != "short" {
+		t.Fatal("coverage boundaries or isolated bodies lost", got)
+	}
+	if historySources(list, 10, true, historyTurn{last: "upper"})[0] != "isolated" {
+		t.Fatal("coverage starved an isolated source")
+	}
+	if historySources(list, 0, false, historyTurn{})[0] != "isolated" {
+		t.Fatal("unknown height treated as genesis")
+	}
+	now := time.Now()
+	list[2].changed = now.Add(time.Second)
+	if historySources(list, 10, true, historyTurn{last: "upper", at: now})[0] != "lower" {
+		t.Fatal("new coverage did not wake the preferred source")
+	}
+	tip := tipRecord{checked: now, expires: now.Add(tipLifetime)}
+	tip.Target, tip.TargetHeight = p2p.Hash{1}, 10
+	tip.failed(now, ledger.ErrHistoryPending)
+	list[0].changed = now.Add(time.Millisecond)
+	if tip.reusable(list[0].changed, tip.base, list[:1]) {
+		t.Fatal("new isolated source ignored during history backoff")
+	}
+}
+
+func TestHistoryCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &Service{ctx: ctx, downloads: make(chan struct{}, 1), peers: map[peer.ID]remote{"source": {id: "source"}}}
+	id := p2p.Hash{1}
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	var held atomic.Int32
+	go func() {
+		_, _, err := s.fetchHistory(id, 1, true, func(ctx context.Context, src peer.ID, k byte, b []byte) ([]byte, func(), error) {
+			held.Add(1)
+			close(started)
+			<-ctx.Done()
+			return nil, func() { held.Add(-1) }, ctx.Err()
+		})
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("download did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || len(s.downloads) != 0 || held.Load() != 0 || len(s.history) != 0 {
+			t.Fatal("cancelled download leaked resources", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancellation blocked")
+	}
+}
+
+func TestSyncEvents(t *testing.T) {
+	for _, scenario := range []string{"at completion", "burst", "after completion"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				s := &Service{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1)}
+				defer s.Close()
+				finish := make(chan struct{})
+				ticks := make(chan time.Time)
+				var rounds, active atomic.Int32
+				synchronize := func() {
+					if active.Add(1) != 1 {
+						t.Error("overlapping synchronization rounds")
+					}
+					defer active.Add(-1)
+					if rounds.Add(1) == 1 {
+						select {
+						case <-finish:
+						case <-ctx.Done():
+						}
+					}
+				}
+				processed := 0
+				s.run(func() {
+					s.syncEvents(ticks, synchronize, func(i int) {
+						if i != processed {
+							t.Error("synchronization changed the periodic counter")
+						}
+						processed++
+					})
+				})
+				s.signal()
+				synctest.Wait()
+				if rounds.Load() != 1 || active.Load() != 1 {
+					t.Fatal("first round did not reach the barrier")
+				}
+				ticks <- time.Now()
+				synctest.Wait()
+				if processed != 1 {
+					t.Fatal("worker blocked periodic processing")
+				}
+				switch scenario {
+				case "at completion":
+					s.signal()
+					close(finish)
+				case "burst":
+					for range 32 {
+						s.signal()
+						synctest.Wait()
+					}
+					if rounds.Load() != 1 {
+						t.Fatal("burst started another round before completion")
+					}
+					s.signal()
+					close(finish)
+				case "after completion":
+					close(finish)
+					synctest.Wait()
+					s.signal()
+				}
+				// No further tick is supplied to wake the second round.
+				synctest.Wait()
+				if rounds.Load() != 2 || active.Load() != 0 {
+					t.Fatal("lost or repeated synchronization", rounds.Load())
+				}
+				ticks <- time.Now()
+				synctest.Wait()
+				if processed != 2 || rounds.Load() != 2 {
+					t.Fatal("unexpected periodic work or stale repeat")
+				}
+			})
+		})
+	}
+}
+
+func TestSyncEventsRejectedStartAndClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		s := &Service{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1)}
+		defer s.Close()
+		var rounds atomic.Int32
+		s.run(func() {
+			s.syncEvents(nil, func() {
+				rounds.Add(1)
+				<-ctx.Done()
+			}, nil)
+		})
+		// Force run to reject the first request without stopping the loop.
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+		s.signal()
+		synctest.Wait()
+		if rounds.Load() != 0 {
+			t.Fatal("rejected worker started")
+		}
+		s.mu.Lock()
+		s.closed = false
+		s.mu.Unlock()
+		s.signal()
+		synctest.Wait()
+		if rounds.Load() != 1 {
+			t.Fatal("rejection left synchronization busy")
+		}
+		s.signal()
+		synctest.Wait()
+		if err := s.Close(); err != nil || rounds.Load() != 1 {
+			t.Fatal("shutdown started pending work", err, rounds.Load())
+		}
+	})
+}
+
+func TestPoolSyncSingleFlight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		s := &Service{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1)}
+		defer s.Close()
+		s.cfg.MempoolSync = true
+		s.cfg.MempoolSyncPeers = 1
+		s.cfg.MempoolSyncIntervalSeconds = 5
+		list := []remote{{id: "first"}, {id: "unused"}}
+		query, stop := context.WithCancel(ctx)
+		defer stop()
+		var calls, active atomic.Int32
+		from := func(id peer.ID) {
+			if active.Add(1) != 1 {
+				t.Error("overlapping pool queries")
+			}
+			defer active.Add(-1)
+			switch calls.Add(1) {
+			case 1:
+				if id != "first" {
+					t.Error("wrong first peer")
+				}
+				<-query.Done()
+			case 2:
+				if id != "fresh" {
+					t.Error("stale peer list")
+				}
+			default:
+				t.Error("unexpected extra query")
+			}
+		}
+		s.startPoolSync(list, from)
+		synctest.Wait()
+		if active.Load() != 1 {
+			t.Fatal("query did not start")
+		}
+		// A blocked request must not hold the peer lock.
+		s.State()
+		s.startPoolSync(list, from)
+		if s.poolAgain {
+			t.Fatal("request before the interval queued another round")
+		}
+		time.Sleep(6 * time.Second)
+		for range 32 {
+			go s.startPoolSync(list, from)
+		}
+		synctest.Wait()
+		if calls.Load() != 1 || !s.poolRunning || !s.poolAgain || len(s.wake) != 0 {
+			t.Fatal("overdue requests did not coalesce")
+		}
+		stop()
+		synctest.Wait()
+		if active.Load() != 0 || s.poolRunning || s.poolAgain || len(s.wake) != 1 {
+			t.Fatal("query cancellation retained the reservation or lost the wakeup")
+		}
+		<-s.wake
+		s.startPoolSync([]remote{{id: "fresh"}}, from)
+		synctest.Wait()
+		s.startPoolSync(list, from)
+		synctest.Wait()
+		if calls.Load() != 2 || active.Load() != 0 || s.poolRunning || len(s.wake) != 0 {
+			t.Fatal("incorrect interval after restart")
+		}
+	})
+}
+
+func TestPoolSyncExitPaths(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		s := &Service{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1)}
+		defer s.Close()
+		s.cfg.MempoolSyncPeers = 2
+		s.cfg.MempoolSyncIntervalSeconds = 1
+		list := []remote{{id: "first"}, {id: "second"}}
+		unexpected := func(peer.ID) { t.Error("unexpected query") }
+		s.startPoolSync(list, unexpected)
+		s.cfg.MempoolSync = true
+		s.startPoolSync(nil, unexpected)
+		s.closed = true
+		s.startPoolSync(list, unexpected)
+		s.closed = false
+		synctest.Wait()
+		if s.poolRunning || s.poolAgain || !s.lastPool.IsZero() {
+			t.Fatal("skipped work consumed the interval")
+		}
+		var calls atomic.Int32
+		s.startPoolSync(list, func(id peer.ID) {
+			calls.Add(1)
+			<-ctx.Done()
+		})
+		synctest.Wait()
+		time.Sleep(time.Second)
+		s.startPoolSync(list, unexpected)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if calls.Load() != 1 || s.poolRunning || s.poolAgain || len(s.wake) != 0 {
+			t.Fatal("shutdown retained the reservation or scheduled more work")
+		}
+	})
+}
+
+func TestServiceCloseStopsLedgerAdmission(t *testing.T) {
+	g := must(genesis.CreateGenesisBlock(block.ChainID{1}, 0, must(identity.GenerateKey())))
+	var now atomic.Uint64
+	s := node(t, g, &now)
+	cancelled, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	if !s.run(func() {
+		<-s.ctx.Done()
+		close(cancelled)
+		<-resume
+	}) {
+		t.Fatal("worker rejected")
+	}
+	closed := make(chan error, 2)
+	for range 2 {
+		go func() { closed <- s.Close() }()
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("service did not cancel network work")
+	}
+	if _, err := s.Ledger.Block(g.Hash); !errors.Is(err, disk.ErrClosed) {
+		t.Fatal("ledger accepted a read while stopping", err)
+	}
+	select {
+	case err := <-closed:
+		t.Fatal("closed before network worker returned", err)
+	default:
+	}
+	unblock()
+	for range 2 {
+		select {
+		case err := <-closed:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("service shutdown blocked")
+		}
+	}
+}
+
+func TestLedgerCloseCancelsServiceDownloads(t *testing.T) {
+	g := must(genesis.CreateGenesisBlock(block.ChainID{1}, 0, must(identity.GenerateKey())))
+	var now atomic.Uint64
+	s := node(t, g, &now)
+	if err := s.Ledger.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-s.ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("ledger shutdown did not cancel the service context")
+	}
+}
+
+func TestSubscriptionMaintenanceError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &Service{ctx: ctx, Ledger: &ledger.Ledger{}}
+	tx := errors.New("transaction subscription stopped")
+	block := errors.New("block subscription stopped")
+	retry := errors.New("transaction retry failed")
+	s.reportSubscription(p2p.MessageTx, tx)
+	s.reportSubscription(p2p.MessageCompactBlock, block)
+	s.reportSubscription(p2p.MessageTx, retry)
+	if err := s.MaintenanceError(); errors.Is(err, tx) || !errors.Is(err, retry) || !errors.Is(err, block) {
+		t.Fatal("expected latest error for each topic", err)
+	}
+	s.reportSubscription(p2p.MessageTx, nil)
+	if err := s.MaintenanceError(); errors.Is(err, retry) || !errors.Is(err, block) {
+		t.Fatal("recovery must clear only the transaction error", err)
+	}
+	s.reportSubscription(p2p.MessageCompactBlock, nil)
+	cancel()
+	s.reportSubscription(p2p.MessageTx, context.Canceled)
+	if err := s.MaintenanceError(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDownloadedFrameAdoption(t *testing.T) {
+	key := must(identity.GenerateKey())
+	g := must(genesis.CreateGenesisBlock(block.ChainID{1}, 0, key))
+	var now atomic.Uint64
+	producer, target := node(t, g, &now), node(t, g, &now)
+	raw := mine(t, producer, key)
+	id := p2p.Hash(raw[:block.HashSize])
+	cursor := target.Ledger.Branch()
+	releases := 0
+	download := func() frame {
+		reply := bytes.Clone(raw)
+		f := must(target.downloadBlock(target.ctx, id, "source", func(context.Context, peer.ID, byte, []byte) ([]byte, func(), error) {
+			return reply, func() { releases++ }, nil
+		}))
+		if f.decoded == nil || f.decoded.Hash() != id {
+			t.Fatal("missing decoded download")
+		}
+		// Adoption must not decode the transport buffer a second time.
+		clear(reply)
+		return f
+	}
+	f := download()
+	if err := f.consume(target.ctx, cursor, nil); !errors.Is(err, ledger.ErrDeferred) || releases != 1 || target.Ledger.View().Tip() != g.Hash {
+		t.Fatal("early activation or missing release", err, releases)
+	}
+	ctx, cancel := context.WithCancel(target.ctx)
+	cancel()
+	f = download()
+	if err := f.consume(ctx, cursor, nil); !errors.Is(err, context.Canceled) || releases != 2 {
+		t.Fatal("canceled download retained permit", err)
+	}
+	f = download()
+	if err := f.consume(target.ctx, cursor, disk.ErrClosed); !errors.Is(err, disk.ErrClosed) || releases != 3 {
+		t.Fatal("skipped download retained permit", err)
+	}
+	now.Store(300)
+	if err := producer.Ledger.Process(); err != nil {
+		t.Fatal(err)
+	}
+	f = download()
+	if err := f.consume(target.ctx, cursor, nil); err != nil || releases != 4 || f.release != nil || f.decoded != nil {
+		t.Fatal("adoption or permit release failed", err)
+	}
+	if !bytes.Equal(must(target.Ledger.Block(id)), raw) || !bytes.Equal(target.Ledger.View().Metadata(), producer.Ledger.View().Metadata()) {
+		t.Fatal("stored bytes or state differ from local activation")
+	}
+	if err := target.Ledger.View().Audit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Compare the CPU passes before the synchronous write on identical input.
+// Database latency is deliberately excluded from both cases.
+func BenchmarkHistoricalPasses(b *testing.B) {
+	key := must(identity.GenerateKey())
+	g := must(genesis.CreateGenesisBlock(block.ChainID{1}, 0, key))
+	var now atomic.Uint64
+	source := node(b, g, &now)
+	parent := source.Ledger.View()
+	raw := mine(b, source, key)
+	id := p2p.Hash(raw[:block.HashSize])
+	v := must(validation.New(validation.DefaultLimits()))
+	for _, path := range []string{"reference", "decoded"} {
+		b.Run(path, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(raw)))
+			var decodes, serializations, validations int
+			for b.Loop() {
+				var r validation.Result
+				if path == "reference" {
+					var received, adopted block.Block
+					if err := received.UnmarshalBinary(raw); err != nil || received.Hash != id || received.CheckHash() != nil {
+						b.Fatal("download failed", err)
+					}
+					decodes++
+					if err := adopted.UnmarshalBinary(raw); err != nil {
+						b.Fatal(err)
+					}
+					decodes++
+					r = v.ValidateBlock(parent, &adopted, 300)
+					validations++
+					if _, err := adopted.MarshalBinary(); err != nil {
+						b.Fatal(err)
+					}
+					serializations++
+				} else {
+					decoded := must(disk.DecodeFrame(raw))
+					decodes++
+					if decoded.Hash() != id || decoded.CheckHash() != nil {
+						b.Fatal("download failed")
+					}
+					r = decoded.Validate(v, parent, 300)
+					validations++
+				}
+				if r.Status != validation.Valid || r.View().Tip() != id {
+					b.Fatal(r)
+				}
+			}
+			b.ReportMetric(float64(decodes)/float64(b.N), "decodes/block")
+			b.ReportMetric(float64(serializations)/float64(b.N), "serializations/block")
+			b.ReportMetric(float64(validations)/float64(b.N), "validations/block")
+		})
+	}
+}
+
+func TestResumeAcrossSources(t *testing.T) {
+	key := must(identity.GenerateKey())
+	g := must(genesis.CreateGenesisBlock(block.ChainID{1}, 0, key))
+	var x, y atomic.Uint64
+	source, local := node(t, g, &x), node(t, g, &y)
+	other := must(identity.GenerateKey())
+	extend := func(n *Service, clock *atomic.Uint64, signer *identity.PrivateKey, count int) {
+		for range count {
+			mine(t, n, signer)
+			clock.Add(300)
+			if err := n.Ledger.Process(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	extend(source, &x, key, 9)
+	extend(local, &y, other, 7)
+	y.Store(x.Load())
+	s := &Service{ctx: local.ctx, Ledger: local.Ledger, cfg: local.cfg, net: local.net, host: local.host}
+	s.cfg.MaxConcurrentBlockDownloads = 1
+	status := source.Ledger.NetworkStatus()
+	stop := must(source.Ledger.ActiveHash(7))
+	anchor := must(source.Ledger.ActiveHash(6))
+	requests := make(map[p2p.Hash]int)
+	var locators []p2p.Hash
+	headers := func(ctx context.Context, src peer.ID, kind byte, payload []byte) ([]byte, func(), error) {
+		loc := must(p2p.ParseLocator(payload, s.net.GenesisBlockHash))
+		locators = append(locators, loc.Hashes[0])
+		raw, code, release := source.serve(kind, payload)
+		if code != 0 {
+			t.Fatal("header response", code)
+		}
+		return raw, release, nil
+	}
+	fetch := func(ctx context.Context, id p2p.Hash, ids []peer.ID, recent bool) (frame, error) {
+		requests[id]++
+		if id == stop && ids[0] != "third" {
+			return frame{}, ErrNoSource
+		}
+		raw, err := source.Ledger.Block(id)
+		return frame{raw: raw}, err
+	}
+	var p Progress
+	run := func(id peer.ID) error {
+		r := remote{id: id, status: status}
+		s.peers = map[peer.ID]remote{id: r}
+		locators = nil
+		p = Progress{Target: status.Tip, TargetHeight: status.Height}
+		return s.followWith(s.ctx, r, []remote{r}, &p, headers, fetch)
+	}
+	if err := run("first"); !errors.Is(err, ErrNoSource) || len(locators) < 3 || p.ValidatedHeight != 6 || p.LinkedHeight != 9 {
+		t.Fatal("wrong interruption checkpoint", err, p, len(locators))
+	}
+	if err := run("second"); !errors.Is(err, ErrNoSource) || len(locators) != 1 || locators[0] != anchor {
+		t.Fatal("second source repeated the prefix", err, locators)
+	}
+	extend(local, &y, other, 1)
+	if err := run("third"); err != nil || len(locators) == 0 || locators[0] == anchor {
+		t.Fatal("changed base did not restart the locator", err)
+	}
+	for h := uint64(1); h <= status.Height; h++ {
+		id := must(source.Ledger.ActiveHash(h))
+		want := 1
+		if id == stop {
+			want = 3
+		}
+		if requests[id] != want {
+			t.Fatal("unexpected body requests", h, requests[id], want)
+		}
+	}
+	if len(s.branches) != 0 || s.Ledger.View().Tip() != status.Tip || p.ValidatedHeight != status.Height {
+		t.Fatal("incomplete adoption or retained cursor", p)
+	}
+}
+
+func TestPausedBranchBounds(t *testing.T) {
+	s := &Service{}
+	now := time.Now()
+	for i := 1; i <= maxPausedBranches+1; i++ {
+		s.pauseBranch(p2p.Hash{byte(i)}, branchProgress{until: now.Add(time.Duration(i) * time.Minute)})
+	}
+	if _, ok := s.branches[p2p.Hash{1}]; ok || len(s.branches) != maxPausedBranches {
+		t.Fatal("oldest cursor not evicted")
+	}
+	s.retryDue(now.Add(tipLifetime))
+	if len(s.branches) != 0 {
+		t.Fatal("idle cursors retained")
+	}
+}
+
+func TestInterruptedPoolRelay(t *testing.T) {
+	k := must(identity.GenerateKey())
+	chain := block.ChainID{1}
+	g := must(genesis.CreateGenesisBlock(chain, 0, k))
+	var now atomic.Uint64
+	s := node(t, g, &now)
+	txContext := g.Header.Context(chain)
+	wd := must(transaction.NewGenesisWithdrawal(0, 20, must(txContext.Hash(g.Body[0])), transaction.Recipient{RecipientAddress: identity.Address{5}, Amount: must(monetary.ParseGLB("1"))}))
+	raw := must(transaction.Marshal(wd))
+	id := must(txContext.Hash(wd))
+	ctx, cancel := context.WithCancel(s.ctx)
+	defer cancel()
+	calls := 0
+	publish := func(data []byte) error {
+		calls++
+		if !bytes.Equal(data, raw) || !bytes.Equal(s.Ledger.PoolRaw(id), raw) {
+			t.Fatal("publication preceded admission")
+		}
+		if calls == 1 {
+			cancel()
+			return ctx.Err()
+		}
+		return nil
+	}
+	err := s.relayTransaction(ctx, raw, &id, publish)
+	if !errors.Is(err, ErrRelayDeferred) || !errors.Is(err, context.Canceled) || !errors.Is(s.MaintenanceError(), context.Canceled) {
+		t.Fatal("missing interruption cause", err)
+	}
+	if err = s.relayTransaction(ctx, raw, &id, publish); !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatal("canceled request retried", err)
+	}
+	if err = s.relayTransaction(s.ctx, raw, &id, publish); err != nil || calls != 1 {
+		t.Fatal("remote duplicate relayed", err)
+	}
+	if !errors.Is(s.MaintenanceError(), context.Canceled) {
+		t.Fatal("duplicate cleared failure")
+	}
+	if err = s.broadcast(wd, publish); err != nil || calls != 2 || errors.Is(s.MaintenanceError(), ErrRelayDeferred) {
+		t.Fatal("explicit retry failed", err)
+	}
+	if ids := s.Ledger.PoolPage(nil); len(ids) != 1 || ids[0] != id || !bytes.Equal(s.Ledger.PoolRaw(id), raw) {
+		t.Fatal("local admission changed")
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -19,30 +20,45 @@ import (
 var ErrRelayDeferred = errors.New("transaction admitted but relay deferred")
 
 func (s *Service) admit(raw []byte, expected *p2p.ID) (bool, error) {
-	return s.admitForRelay(raw, expected, false)
+	// Gossip validation only needs the decision. It does not publish here.
+	_, ok, err := s.admitForRelay(raw, expected, false)
+	return ok, err
 }
 
-func (s *Service) admitForRelay(raw []byte, expected *p2p.ID, local bool) (bool, error) {
-	tx, e := transaction.Unmarshal(raw)
-	if e != nil || !p2p.Individual(tx.TypeCode()) {
-		return false, p2p.ErrInvalid
+func (s *Service) admitForRelay(raw []byte, expected *p2p.ID, local bool) (p2p.ID, bool, error) {
+	var id p2p.ID
+	tx, err := transaction.Unmarshal(raw)
+	if err != nil || !p2p.Individual(tx.TypeCode()) {
+		return id, false, p2p.ErrInvalid
 	}
-	if expected != nil {
+	if expected != nil || local {
 		ctx := transaction.Context{ChainID: s.net.ChainID}
-		id, e := ctx.Hash(tx)
-		if e != nil || id != *expected {
-			return false, p2p.ErrInvalid
-		}
-	}
-	r := s.Ledger.Add(tx)
-	if local && r.Status == validation.Duplicate {
-		ctx := transaction.Context{ChainID: s.net.ChainID}
-		id, err := ctx.Hash(tx)
+		id, err = ctx.Hash(tx)
 		if err != nil {
-			return false, err
+			return id, false, fmt.Errorf("%w: hash transaction: %w", p2p.ErrInvalid, err)
 		}
-		if !bytes.Equal(s.Ledger.PoolRaw(id), raw) {
-			return false, p2p.ErrInvalid
+		if expected != nil && id != *expected {
+			return id, false, p2p.ErrInvalid
+		}
+	}
+	var r validation.Result
+	var stored []byte
+	if local {
+		stored = s.Ledger.PoolRaw(id)
+	}
+	if stored == nil {
+		r = s.Ledger.Add(tx)
+		if local && r.Status == validation.Duplicate {
+			// Another admission won the race between the lookup and Add.
+			stored = s.Ledger.PoolRaw(id)
+			if stored == nil {
+				return id, false, p2p.ErrInvalid
+			}
+		}
+	}
+	if stored != nil {
+		if !bytes.Equal(stored, raw) {
+			return id, false, p2p.ErrInvalid
 		}
 		r = s.Ledger.CheckTransaction(tx)
 	}
@@ -54,7 +70,7 @@ func (s *Service) admitForRelay(raw []byte, expected *p2p.ID, local bool) (bool,
 		case *transaction.BatchTransfer:
 			a = identity.DeriveAddress(t.SenderPublicKey)
 		default:
-			return false, nil
+			return id, false, nil
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -66,14 +82,14 @@ func (s *Service) admitForRelay(raw []byte, expected *p2p.ID, local bool) (bool,
 					}
 				}
 				if len(s.pending) >= 4096 {
-					return false, nil
+					return id, false, nil
 				}
 			}
 			s.pending[a] = rate.NewLimiter(1, 4)
 		}
-		return s.pending[a].Allow() && s.relay.AllowN(time.Now(), len(raw)), nil
+		return id, s.pending[a].Allow() && s.relay.AllowN(time.Now(), len(raw)), nil
 	}
-	return r.Status == validation.Valid, r.Err
+	return id, r.Status == validation.Valid, r.Err
 }
 func (s *Service) BroadcastTransaction(tx transaction.Transaction) error {
 	return s.broadcast(tx, func(raw []byte) error { return gossip.Publish(s.ctx, s.topics.Tx, raw) })
@@ -84,30 +100,89 @@ func (s *Service) broadcast(tx transaction.Transaction, publish func([]byte) err
 	if e != nil {
 		return e
 	}
-	ok, e := s.admitForRelay(raw, nil, true)
+	return s.relayTransaction(s.ctx, raw, nil, publish)
+}
+
+// A nil expected ID denotes an explicit local submission or retry. A remote
+// duplicate must never trigger another publication.
+func (s *Service) relayTransaction(ctx context.Context, raw []byte, expected *p2p.ID, publish func([]byte) error) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	id, ok, err := s.admitForRelay(raw, expected, expected == nil)
+	if err != nil {
+		return err
+	}
 	if !ok {
-		if e == nil {
+		if expected == nil {
 			return ErrRelayDeferred
 		}
-		return e
+		return nil
 	}
-	return publish(raw)
-}
-func (s *Service) syncPool(list []remote) {
+	err = context.Cause(ctx)
+	if err == nil {
+		err = publish(raw)
+	}
+	if err != nil {
+		err = fmt.Errorf("%w: publish transaction %x: %w", ErrRelayDeferred, id, err)
+	}
+	// Keep one failure per service. Unrelated successes must not hide it.
 	s.mu.Lock()
-	if !s.cfg.MempoolSync || time.Since(s.lastPool) < time.Duration(s.cfg.MempoolSyncIntervalSeconds)*time.Second {
-		s.mu.Unlock()
+	if err == nil && s.relayID == id {
+		s.relayID, s.relayErr = p2p.ID{}, nil
+	} else if err != nil && !s.closed && s.ctx.Err() == nil {
+		s.relayID, s.relayErr = id, err
+	}
+	s.mu.Unlock()
+	return err
+}
+
+func (s *Service) syncPool(list []remote) {
+	s.startPoolSync(list, s.poolFrom)
+}
+
+// Measure the interval between starts. Once due, coalesce requests during
+// a long round and let the event loop refresh coverage before the next one.
+func (s *Service) startPoolSync(list []remote, from func(peer.ID)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	n := min(len(list), s.cfg.MempoolSyncPeers)
+	if !s.cfg.MempoolSync || n <= 0 || now.Sub(s.lastPool) < time.Duration(s.cfg.MempoolSyncIntervalSeconds)*time.Second {
 		return
 	}
-	s.lastPool = time.Now()
-	s.mu.Unlock()
-	for _, r := range list[:min(len(list), s.cfg.MempoolSyncPeers)] {
-		if s.ctx.Err() != nil {
-			return
+	if s.poolRunning {
+		s.poolAgain = true
+		return
+	}
+	s.poolRunning = true
+	if !s.runLocked(func() {
+		defer s.finishPoolSync()
+		for _, r := range list[:n] {
+			if s.ctx.Err() != nil {
+				return
+			}
+			from(r.id)
 		}
-		s.poolFrom(r.id)
+	}) {
+		s.poolRunning = false
+		return
+	}
+	s.lastPool = now
+}
+
+func (s *Service) finishPoolSync() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.poolRunning = false
+	if s.poolAgain {
+		s.poolAgain = false
+		if !s.closed && s.ctx.Err() == nil {
+			s.signal()
+		}
 	}
 }
+
 func (s *Service) poolFrom(id peer.ID) {
 	ctx, cancel := context.WithTimeout(s.ctx, time.Duration(s.cfg.MempoolSyncIntervalSeconds)*time.Second)
 	defer cancel()
@@ -151,13 +226,12 @@ func (s *Service) poolFrom(id peer.ID) {
 					return
 				}
 				defer free()
-				ok, e := s.admit(raw, &hash)
-				if e == p2p.ErrInvalid {
+				e = s.relayTransaction(ctx, raw, &hash, func(data []byte) error {
+					return gossip.Publish(ctx, s.topics.Tx, data)
+				})
+				// Publication failures are local and already recorded above.
+				if errors.Is(e, p2p.ErrInvalid) && !errors.Is(e, ErrRelayDeferred) {
 					s.host.Fault(id, 30)
-					return
-				}
-				if ok {
-					gossip.Publish(ctx, s.topics.Tx, raw)
 				}
 			}()
 		}

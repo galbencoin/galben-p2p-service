@@ -59,6 +59,7 @@ const (
 type Progress struct {
 	Target, Dependency            p2p.Hash
 	TargetHeight, ValidatedHeight uint64
+	LinkedHeight                  uint64
 	Err                           error
 	State                         TipState
 	Sources                       []peer.ID
@@ -90,6 +91,9 @@ func (s *Service) TipProgress() map[p2p.Hash]Progress {
 
 type Service struct {
 	tips                                             map[p2p.Hash]tipRecord
+	branches                                         map[p2p.Hash]branchProgress
+	history                                          map[p2p.Hash]historyTurn
+	historyReady                                     atomic.Bool
 	progress                                         Progress
 	reconstructions                                  chan struct{}
 	Ledger                                           *ledger.Ledger
@@ -112,8 +116,11 @@ type Service struct {
 	processing, saving                               atomic.Bool
 	subscriptionErr                                  [2]error
 	processErr, saveErr                              error
-	syncing, dialing, again                          atomic.Bool
+	relayID                                          p2p.ID
+	relayErr                                         error
+	dialing                                          atomic.Bool
 	lastPool                                         time.Time
+	poolRunning, poolAgain                           bool
 	pending                                          map[identity.Address]*rate.Limiter
 	relay                                            *rate.Limiter
 	seen                                             map[p2p.Hash]time.Time
@@ -165,7 +172,7 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 	if e != nil {
 		return nil, e
 	}
-	s.Ledger.SetFetcher(s.fetch)
+	s.Ledger.SetHistoryFetcher(s.fetch, s.clearHistory)
 	s.book, e = discovery.Open(ctx, s.host.Host, dir, net, c.P2P.MaxKnownPeers)
 	if e != nil {
 		return nil, e
@@ -180,17 +187,7 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 		s.mu.Unlock()
 		defer s.wg.Done()
 		return s.validate(c, id, k, b)
-	}, func(k byte, err error) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		i := 0
-		if k == p2p.MessageCompactBlock {
-			i = 1
-		}
-		if !s.closed {
-			s.subscriptionErr[i] = err
-		}
-	})
+	}, s.reportSubscription)
 	if e != nil {
 		return nil, e
 	}
@@ -243,6 +240,14 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 			}
 		}
 	}
+	// A direct ledger shutdown must also unblock service-owned downloads.
+	s.run(func() {
+		select {
+		case <-s.Ledger.Stopping():
+			s.cancel()
+		case <-s.ctx.Done():
+		}
+	})
 	s.run(s.loop)
 	ok = true
 	return s, nil
@@ -250,6 +255,11 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 func (s *Service) run(f func()) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.runLocked(f)
+}
+
+// runLocked registers work under the same lock used by Close.
+func (s *Service) runLocked(f func()) bool {
 	if s.closed || s.ctx.Err() != nil {
 		return false
 	}
@@ -261,9 +271,15 @@ func (s *Service) Close() error {
 	s.once.Do(func() {
 		s.mu.Lock()
 		s.closed = true
+		s.branches = nil
+		s.history = nil
 		s.phase = Stopping
+		if s.Ledger != nil {
+			s.Ledger.BeginClose()
+		}
 		s.mu.Unlock()
 		s.cancel()
+		s.topics.Wait()
 		if s.book != nil {
 			s.closeErr = s.book.DHT.Close()
 		}
@@ -316,9 +332,10 @@ func (s *Service) register(id peer.ID, st p2p.Status) bool {
 		s.mu.Unlock()
 		return false
 	}
-	r := s.peers[id]
+	r, exists := s.peers[id]
 	r.id = id
-	if r.status.Tip != st.Tip || r.status.Earliest > st.Earliest || r.status.Height < st.Height {
+	available := !exists || r.status.Earliest > st.Earliest || r.status.Height < st.Height
+	if available || r.status.Tip != st.Tip {
 		r.changed = time.Now()
 		if s.phase != SyncingBlocks {
 			s.phase = SyncingHeaders
@@ -326,7 +343,14 @@ func (s *Service) register(id peer.ID, st p2p.Status) bool {
 	}
 	r.status = st
 	s.peers[id] = r
+	wakeHistory := available && (len(s.history) != 0 || errors.Is(s.processErr, ledger.ErrHistoryPending))
 	s.mu.Unlock()
+	if available {
+		s.Ledger.WakeHistory()
+		if wakeHistory {
+			s.historyReady.Store(true)
+		}
+	}
 	s.book.Remember(s.host.Peerstore().PeerInfo(id))
 	s.signal()
 	return true
@@ -348,6 +372,11 @@ func (s *Service) status(id peer.ID) {
 func (s *Service) ranked() []remote {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.rankedLocked(false)
+}
+
+// History rotation needs a stable tie break even when peers have no RTT yet.
+func (s *Service) rankedLocked(history bool) []remote {
 	list := make([]remote, 0, len(s.peers))
 	for _, r := range s.peers {
 		list = append(list, r)
@@ -363,7 +392,10 @@ func (s *Service) ranked() []remote {
 		if a.status.Earliest != b.status.Earliest {
 			return a.status.Earliest < b.status.Earliest
 		}
-		return a.latency < b.latency
+		if !history || a.latency != b.latency {
+			return a.latency < b.latency
+		}
+		return a.id < b.id
 	})
 	return list
 }
@@ -387,6 +419,29 @@ func (s *Service) ping(id peer.ID) {
 		s.host.Network().ClosePeer(id)
 	}
 }
+func (s *Service) processPending(periodic bool) {
+	if !s.processing.CompareAndSwap(false, true) {
+		return
+	}
+	s.historyReady.Store(false)
+	s.run(func() {
+		defer func() {
+			s.processing.Store(false)
+			if s.historyReady.Load() {
+				s.signal()
+			}
+		}()
+		err := s.Ledger.Process()
+		s.mu.Lock()
+		recovered := s.processErr != nil && err == nil
+		s.processErr = err
+		s.mu.Unlock()
+		if recovered || err != nil && periodic {
+			s.signal()
+		}
+	})
+}
+
 func (s *Service) loop() {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -398,44 +453,11 @@ func (s *Service) loop() {
 		}
 	}
 	dial()
-	for i := 0; ; i++ {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-s.wake:
-			if s.syncing.CompareAndSwap(false, true) {
-				s.run(func() {
-					defer func() {
-						s.syncing.Store(false)
-						if s.again.Swap(false) {
-							s.signal()
-						}
-					}()
-					s.synchronize()
-				})
-			} else {
-				s.again.Store(true)
-			}
-			i--
-			continue
-		case <-tick.C:
-		}
+	s.syncEvents(tick.C, s.synchronize, func(i int) {
 		if (i+1)%5 == 0 {
 			dial()
 		}
-		if s.processing.CompareAndSwap(false, true) {
-			s.run(func() {
-				defer s.processing.Store(false)
-				err := s.Ledger.Process()
-				s.mu.Lock()
-				recovered := s.processErr != nil && err == nil
-				s.processErr = err
-				s.mu.Unlock()
-				if recovered || err != nil && i%5 == 0 {
-					s.signal()
-				}
-			})
-		}
+		s.processPending(i%5 == 0)
 		current := s.Ledger.View().Tip()
 		pending := s.Ledger.HasPendingActivation()
 		if previous != current || activation != pending || s.retryDue(time.Now()) {
@@ -457,6 +479,13 @@ func (s *Service) loop() {
 			s.signal()
 		}
 		if (i+1)%60 == 0 {
+			s.mu.Lock()
+			for id, turn := range s.history {
+				if time.Since(turn.at) >= tipLifetime {
+					delete(s.history, id)
+				}
+			}
+			s.mu.Unlock()
 			s.host.Guard.Sweep()
 			if s.saving.CompareAndSwap(false, true) {
 				s.run(func() {
@@ -469,13 +498,27 @@ func (s *Service) loop() {
 			}
 			s.signal()
 		}
+	})
+}
+
+func (s *Service) reportSubscription(k byte, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.ctx.Err() != nil {
+		return
+	}
+	switch k {
+	case p2p.MessageTx:
+		s.subscriptionErr[0] = err
+	case p2p.MessageCompactBlock:
+		s.subscriptionErr[1] = err
 	}
 }
 
 func (s *Service) MaintenanceError() error {
 	s.mu.Lock()
 	subs := s.subscriptionErr
-	pending, save, syncErr := s.processErr, s.saveErr, s.progress.Err
+	pending, save, syncErr, relay := s.processErr, s.saveErr, s.progress.Err, s.relayErr
 	s.mu.Unlock()
-	return errors.Join(subs[0], subs[1], pending, save, syncErr, s.Ledger.MaintenanceError())
+	return errors.Join(subs[0], subs[1], pending, save, syncErr, relay, s.Ledger.MaintenanceError())
 }
