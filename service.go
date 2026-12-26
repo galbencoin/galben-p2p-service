@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -95,6 +96,7 @@ func (s *Service) TipProgress() map[p2p.Hash]Progress {
 }
 
 type Service struct {
+	logger, syncLogger                               *slog.Logger
 	tips                                             map[p2p.Hash]tipRecord
 	branches                                         map[p2p.Hash]branchProgress
 	history                                          map[p2p.Hash]historyTurn
@@ -109,6 +111,7 @@ type Service struct {
 	cancel                                           context.CancelFunc
 	host                                             *transport.Transport
 	book                                             *discovery.Book
+	mdns                                             io.Closer
 	topics                                           gossip.Topics
 	wg                                               sync.WaitGroup
 	mu                                               sync.Mutex
@@ -133,6 +136,28 @@ type Service struct {
 }
 
 func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, raw []byte, clock func() uint64) (result *Service, err error) {
+	return OpenWithLogger(parent, c, net, raw, clock, nil)
+}
+
+func OpenWithLogger(parent context.Context, c config.Config, net protocol.NetworkConfig, raw []byte, clock func() uint64, logger *slog.Logger) (result *Service, err error) {
+	return OpenWithBootstrap(parent, c, net, raw, clock, logger, nil)
+}
+
+// NormalizeBootstrap validates explicit seeds before the service is opened.
+func NormalizeBootstrap(c config.P2P, addresses []string) ([]string, error) {
+	return discovery.NormalizeBootstrap(addresses, c.LocalOnly, c.MaxKnownPeers)
+}
+
+func OpenWithBootstrap(parent context.Context, c config.Config, net protocol.NetworkConfig, raw []byte, clock func() uint64, logger *slog.Logger, addresses []string) (result *Service, err error) {
+	return OpenWithDiscovery(parent, c, net, raw, clock, logger, addresses, false)
+}
+
+// ValidateMDNS validates the opt-in LAN discovery policy before opening data.
+func ValidateMDNS(c config.P2P, enabled bool) error {
+	return discovery.ValidateMDNS(c.LocalOnly, c.ListenAddress, enabled)
+}
+
+func OpenWithDiscovery(parent context.Context, c config.Config, net protocol.NetworkConfig, raw []byte, clock func() uint64, logger *slog.Logger, addresses []string, mdns bool) (result *Service, err error) {
 	if parent == nil {
 		return nil, errors.New("nil service context")
 	}
@@ -145,7 +170,23 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 	if e := c.P2P.Validate(); e != nil {
 		return nil, e
 	}
+	if c.P2P.LocalOnly && net.Mode != protocol.TestNetwork {
+		return nil, errors.New("local-only P2P is available only in testnet")
+	}
 	if e := net.Validate(); e != nil {
+		return nil, e
+	}
+	if len(addresses) != 0 && net.Mode != protocol.TestNetwork {
+		return nil, errors.New("explicit P2P bootstrap is available only in testnet")
+	}
+	if mdns && net.Mode != protocol.TestNetwork {
+		return nil, errors.New("P2P mDNS is available only in testnet")
+	}
+	if e := ValidateMDNS(c.P2P, mdns); e != nil {
+		return nil, e
+	}
+	seeds, e := NormalizeBootstrap(c.P2P, addresses)
+	if e != nil {
 		return nil, e
 	}
 	dir, e := filepath.Abs(c.Directory(net.Mode))
@@ -185,13 +226,17 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 		relay:           rate.NewLimiter(1<<20, 1<<20),
 		seen:            map[p2p.Hash]time.Time{},
 	}
+	if logger != nil {
+		s.logger = logger.With("component", "p2p")
+		s.syncLogger = logger.With("component", "sync")
+	}
 	ok := false
 	defer func() {
 		if !ok {
 			err = errors.Join(err, s.Close())
 		}
 	}()
-	s.Ledger, e = ledger.Open(c, net, raw, nil, clock)
+	s.Ledger, e = ledger.OpenWithLogger(c, net, raw, nil, clock, logger)
 	if e != nil {
 		return nil, e
 	}
@@ -206,11 +251,11 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 		return nil, e
 	}
 	s.Ledger.SetHistoryFetcher(s.fetch, s.clearHistory)
-	s.book, e = discovery.Open(ctx, s.host.Host, dir, net, c.P2P.MaxKnownPeers)
+	s.book, e = discovery.OpenWithBootstrap(ctx, s.host.Host, dir, net, c.P2P.MaxKnownPeers, c.P2P.LocalOnly, logger, seeds)
 	if e != nil {
 		return nil, e
 	}
-	s.topics, e = gossip.Open(ctx, s.host.Host, net.ChainID, s.allowed, func(c context.Context, id peer.ID, k byte, b []byte) bool {
+	s.topics, e = gossip.OpenWithLogger(ctx, s.host.Host, net.ChainID, s.allowed, func(c context.Context, id peer.ID, k byte, b []byte) bool {
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
@@ -220,7 +265,7 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 		s.mu.Unlock()
 		defer s.wg.Done()
 		return s.validate(c, id, k, b)
-	}, s.reportSubscription)
+	}, s.reportSubscription, logger)
 	if e != nil {
 		return nil, e
 	}
@@ -233,6 +278,9 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 	}
 	s.host.Network().Notify(&network.NotifyBundle{
 		ConnectedF: func(_ network.Network, c network.Conn) {
+			if s.cfg.LocalOnly && s.logger != nil {
+				s.logger.Info("Transport connected", "peer_id", c.RemotePeer().String(), "transport", c.ConnState().Transport)
+			}
 			s.run(func() {
 				if c.Stat().Direction == network.DirOutbound {
 					s.status(c.RemotePeer())
@@ -241,6 +289,7 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 				case <-ctx.Done():
 				case <-time.After(10 * time.Second):
 					if !s.allowed(c.RemotePeer()) {
+						s.disconnect(c.RemotePeer(), "status handshake timeout")
 						c.Close()
 					}
 				}
@@ -250,10 +299,11 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 			s.host.Guard.Remove(c)
 			if len(n.ConnsToPeer(c.RemotePeer())) == 0 {
 				s.mu.Lock()
+				s.disconnect(c.RemotePeer(), "last transport connection closed")
 				delete(s.peers, c.RemotePeer())
 				s.signal()
 				if len(s.peers) == 0 && !s.closed {
-					s.phase = Offline
+					s.setPhaseLocked(Offline)
 					s.progress = Progress{}
 					s.tips = nil
 					s.lastPool = time.Time{}
@@ -262,15 +312,38 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 			}
 		},
 	})
-	for _, prefix := range []string{"/ip4/0.0.0.0", "/ip6/::"} {
+	ips, e := c.P2P.ListenIPs()
+	if e != nil {
+		return nil, e
+	}
+	for _, ip := range ips {
+		family := "/ip6/"
+		if ip.Is4() {
+			family = "/ip4/"
+		}
+		prefix := family + ip.String()
 		for _, suffix := range []string{"/udp/%d/quic-v1", "/tcp/%d"} {
 			a, e := ma.NewMultiaddr(prefix + fmt.Sprintf(suffix, c.P2P.Port))
 			if e != nil {
 				return nil, e
 			}
-			if e = s.host.Network().Listen(a); e != nil && prefix == "/ip4/0.0.0.0" {
-				return nil, e
+			if e = s.host.Network().Listen(a); e != nil {
+				if c.P2P.ListenAddress != "" || ip.Is4() {
+					return nil, e
+				}
+				if s.logger != nil {
+					s.logger.Warn("Optional IPv6 listener unavailable")
+				}
 			}
+		}
+	}
+	if mdns {
+		s.mdns, e = s.book.StartMDNS(ctx, s.host.Host, net, c.P2P.Port)
+		if e != nil {
+			return nil, e
+		}
+		if s.logger != nil {
+			s.logger.Info("P2P mDNS discovery started")
 		}
 	}
 	// A direct ledger shutdown must also unblock service-owned downloads.
@@ -309,15 +382,18 @@ func (s *Service) Close() error {
 		s.closed = true
 		s.branches = nil
 		s.history = nil
-		s.phase = Stopping
+		s.setPhaseLocked(Stopping)
 		if s.Ledger != nil {
 			s.Ledger.BeginClose()
 		}
 		s.mu.Unlock()
 		s.cancel()
+		if s.mdns != nil {
+			s.closeErr = s.mdns.Close()
+		}
 		s.topics.Wait()
-		if s.book != nil {
-			s.closeErr = s.book.DHT.Close()
+		if s.book != nil && s.book.DHT != nil {
+			s.closeErr = errors.Join(s.closeErr, s.book.DHT.Close())
 		}
 		if s.host != nil {
 			s.closeErr = errors.Join(s.closeErr, s.host.Close())
@@ -343,7 +419,7 @@ func (s *Service) set(st State) {
 		if len(s.peers) == 0 {
 			st = Offline
 		}
-		s.phase = st
+		s.setPhaseLocked(st)
 		if st == Offline {
 			s.tips = nil
 			s.progress = Progress{}
@@ -377,11 +453,17 @@ func (s *Service) register(id peer.ID, st p2p.Status) bool {
 	if available || r.status.Tip != st.Tip {
 		r.changed = time.Now()
 		if s.phase != SyncingBlocks {
-			s.phase = SyncingHeaders
+			s.setPhaseLocked(SyncingHeaders)
 		}
+	}
+	if s.syncLogger != nil && s.syncLogger.Enabled(s.ctx, levelTrace) && (!exists || r.status.Height != st.Height || r.status.Tip != st.Tip || r.status.Earliest != st.Earliest) {
+		s.syncLogger.Log(s.ctx, levelTrace, "Peer chain announcement", "peer_id", id.String(), "height", st.Height, "earliest", st.Earliest, "tip", fmt.Sprintf("%x", st.Tip[:]))
 	}
 	r.status = st
 	s.peers[id] = r
+	if !exists && s.logger != nil {
+		s.logger.Info("Peer accepted", "peer_id", id.String(), "announced_height", st.Height)
+	}
 	wakeHistory := available && (len(s.history) != 0 || errors.Is(s.processErr, ledger.ErrHistoryPending))
 	s.mu.Unlock()
 	if available {
@@ -398,6 +480,7 @@ func (s *Service) status(id peer.ID) {
 	b, done, e := s.host.Request(s.ctx, id, p2p.MessageStatus, s.Ledger.NetworkStatus().Bytes())
 	if e != nil {
 		if !s.allowed(id) || errors.Is(e, transport.RemoteError(p2p.ErrorIncompatibleNetwork)) {
+			s.disconnect(id, "status request failed or incompatible network")
 			s.host.Network().ClosePeer(id)
 		}
 		return
@@ -405,6 +488,7 @@ func (s *Service) status(id peer.ID) {
 	defer done()
 	st, e := p2p.ParseStatus(b)
 	if e != nil || !s.register(id, st) {
+		s.disconnect(id, "invalid or incompatible status")
 		s.host.Network().ClosePeer(id)
 	}
 }
@@ -456,6 +540,7 @@ func (s *Service) ping(id peer.ID) {
 	}
 	s.mu.Unlock()
 	if r.failures >= 3 {
+		s.disconnect(id, "ping failure limit reached")
 		s.host.Network().ClosePeer(id)
 	}
 }
@@ -474,6 +559,9 @@ func (s *Service) processPending(periodic bool) {
 		err := s.Ledger.Process()
 		s.mu.Lock()
 		recovered := s.processErr != nil && err == nil
+		if s.logger != nil && err != nil && s.processErr == nil && !errors.Is(err, ledger.ErrHistoryPending) {
+			s.logger.Warn("Pending block processing failed")
+		}
 		s.processErr = err
 		s.mu.Unlock()
 		if recovered || err != nil && periodic {
@@ -498,7 +586,11 @@ func (s *Service) loop() {
 			dial()
 		}
 		s.processPending(i%5 == 0)
-		current := s.Ledger.View().Tip()
+		view := s.Ledger.View()
+		current := view.Tip()
+		if previous != current && s.syncLogger != nil {
+			s.syncLogger.Info("Chain tip changed", "height", view.Height())
+		}
 		pending := s.Ledger.HasPendingActivation()
 		if previous != current || activation != pending || s.retryDue(time.Now()) {
 			s.signal()
@@ -532,6 +624,9 @@ func (s *Service) loop() {
 					defer s.saving.Store(false)
 					err := s.book.Save()
 					s.mu.Lock()
+					if s.logger != nil && err != nil && s.saveErr == nil {
+						s.logger.Warn("Peer book save failed")
+					}
 					s.saveErr = err
 					s.mu.Unlock()
 				})

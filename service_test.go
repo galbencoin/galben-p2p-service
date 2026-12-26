@@ -6,7 +6,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -40,6 +42,10 @@ func must[T any](v T, e error) T {
 }
 func node(t testing.TB, g *block.Block, now *atomic.Uint64) *Service {
 	t.Helper()
+	return nodeWithLogger(t, g, now, nil)
+}
+func nodeWithLogger(t testing.TB, g *block.Block, now *atomic.Uint64, logger *slog.Logger) *Service {
+	t.Helper()
 	l := must(net.Listen("tcp4", "127.0.0.1:0"))
 	port := l.Addr().(*net.TCPAddr).Port
 	l.Close()
@@ -47,7 +53,7 @@ func node(t testing.TB, g *block.Block, now *atomic.Uint64) *Service {
 	cfg := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: block.ChainID{1}, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}
 	cfg.Consensus.BaseDifficulty = 2
 	c.P2P.MaxPendingHeaders = 3
-	s, e := Open(context.Background(), c, cfg, must(g.MarshalBinary()), now.Load)
+	s, e := OpenWithLogger(context.Background(), c, cfg, must(g.MarshalBinary()), now.Load, logger)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -342,7 +348,8 @@ func TestPartialCoverage(t *testing.T) {
 
 	// Drive a separate worker without the periodic loop. The third peer
 	// advertises a real branch but has no connection to serve its data.
-	s := &Service{ctx: a.ctx, Ledger: a.Ledger, host: a.host, cfg: a.cfg, net: a.net, peers: map[peer.ID]remote{}}
+	var logs bytes.Buffer
+	s := &Service{syncLogger: slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})), ctx: a.ctx, Ledger: a.Ledger, host: a.host, cfg: a.cfg, net: a.net, peers: map[peer.ID]remote{}}
 	s.cfg.MempoolSync = false
 	defer s.wg.Wait()
 	for _, id := range []peer.ID{"local-a", "local-b"} {
@@ -352,6 +359,9 @@ func TestPartialCoverage(t *testing.T) {
 	s.peers[id] = remote{id: id, status: claim, changed: time.Now()}
 	s.synchronize()
 	p := s.Progress()
+	if !strings.Contains(logs.String(), "Synchronization retry scheduled") {
+		t.Fatal(logs.String())
+	}
 	if s.State() != PartialCoverage || p.State != Announced || p.Target != claim.Tip || p.Dependency != claim.Tip || p.Err == nil || p.NextRetry.IsZero() || p.LocalHeight != 2 {
 		t.Fatal(s.State(), p)
 	}

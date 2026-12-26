@@ -224,7 +224,7 @@ func (s *Service) downloadBlock(ctx context.Context, id p2p.Hash, src peer.ID, r
 		}
 		return frame{}, err
 	}
-	decoded, err := disk.DecodeFrame(raw)
+	decoded, err := disk.DecodeFrameWithRules(raw, block.RulesFor(s.net))
 	if err == nil && decoded.Hash() == id && decoded.CheckHash() == nil && (decoded.Header().Height == 0) == (id == s.net.GenesisBlockHash) {
 		return frame{raw: raw, decoded: decoded, release: free}, nil
 	}
@@ -326,13 +326,13 @@ func (s *Service) reconstruct(ctx context.Context, c *compact.Candidate, ids []p
 			}
 		}
 		if len(missing)*2 <= len(c.Parts) && s.fill(ctx, c, missing, ids) {
-			raw, e := c.Assemble(s.net.ChainID)
+			raw, e := c.AssembleWithRules(s.net.ChainID, block.RulesFor(s.net))
 			if e != nil && len(missing) < len(c.Missing) {
 				for _, entry := range c.Missing {
 					c.Parts[entry.Index] = nil
 				}
 				if s.fill(ctx, c, c.Missing, ids) {
-					raw, e = c.Assemble(s.net.ChainID)
+					raw, e = c.AssembleWithRules(s.net.ChainID, block.RulesFor(s.net))
 				}
 			}
 			if e == nil {
@@ -348,7 +348,7 @@ func (s *Service) recent(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame
 	if len(ids) > 0 && id != s.net.GenesisBlockHash {
 		b, free, e := s.blockRequest(ctx, ids[0], p2p.MessageGetCompactBlock, id[:])
 		if e == nil {
-			c, e := compact.Decode(b)
+			c, e := compact.DecodeWithRules(b, block.RulesFor(s.net))
 			if e == nil && c.Block.Hash == id && s.precheck(&c.Block) {
 				f, err := s.reconstruct(ctx, c, ids)
 				c.Parts = nil
@@ -375,10 +375,10 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 		ok, err := s.admit(b, nil)
 		return err == nil && ok
 	}
-	ctx, cancel := context.WithTimeout(ctx, p2p.BlockReconstructionTimeout*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, s.Ledger.ReconstructionTimeout())
 	defer cancel()
 	a := s.Ledger.Arrival()
-	c, e := compact.Decode(b)
+	c, e := compact.DecodeWithRules(b, block.RulesFor(s.net))
 	if e != nil || !s.precheck(&c.Block) {
 		return false
 	}
@@ -404,7 +404,7 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 	if e != nil || parent.Header.Height != h.Height-1 {
 		return false
 	}
-	timing, e := protocol.BlockInterval(block.MinimumBlockInterval).CheckBlock(h.Timestamp, h.ActivationTimestamp, parent.Header.ActivationTimestamp, s.Ledger.Now())
+	timing, e := protocol.BlockInterval(block.RulesFor(s.net).MinimumBlockInterval).CheckBlock(h.Timestamp, h.ActivationTimestamp, parent.Header.ActivationTimestamp, s.Ledger.Now())
 	if e != nil {
 		return false
 	}

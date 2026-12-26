@@ -181,7 +181,8 @@ func (s *Service) synchronize() {
 	if len(list) == 0 {
 		s.mu.Lock()
 		if !s.closed && len(s.peers) == 0 {
-			s.phase, s.progress, s.tips = Offline, Progress{}, nil
+			s.setPhaseLocked(Offline)
+			s.progress, s.tips = Progress{}, nil
 		}
 		s.mu.Unlock()
 		return
@@ -218,11 +219,13 @@ func (s *Service) synchronize() {
 		return
 	}
 	if len(s.peers) == 0 {
-		s.phase, s.progress, s.tips = Offline, Progress{}, nil
+		s.setPhaseLocked(Offline)
+		s.progress, s.tips = Progress{}, nil
 		s.mu.Unlock()
 		return
 	}
 	s.tips = make(map[p2p.Hash]tipRecord)
+	previousPhase := s.phase
 	s.phase = Synced
 	s.progress = Progress{ValidatedHeight: current.Height(), LocalHeight: current.Height()}
 	var matched []remote
@@ -260,6 +263,7 @@ func (s *Service) synchronize() {
 		s.phase = SyncingBlocks
 	}
 	phase := s.phase
+	s.logPhase(previousPhase, phase)
 	s.mu.Unlock()
 	if phase == PartialCoverage {
 		list = matched
@@ -308,6 +312,9 @@ func (s *Service) checkTip(t *tipRecord, r remote, list []remote) {
 			t.State = NotBetter
 		}
 		t.failed(time.Now(), err)
+		if s.syncLogger != nil {
+			s.syncLogger.Debug("Synchronization retry scheduled", "target_height", t.TargetHeight, "delay", t.delay)
+		}
 		return
 	}
 	t.State, t.Dependency, t.delay = NotBetter, p2p.Hash{}, 0
@@ -491,7 +498,7 @@ func (s *Service) download(ctx context.Context, cursor *ledger.Branch, r remote,
 			// can replace a request, and it must pass the normal adoption checks.
 			raw, err := s.Ledger.Block(id)
 			if err == nil {
-				if len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize || p2p.Hash(raw[:block.HashSize]) != id {
+				if len(raw) < block.FixedSize || len(raw) > block.RulesFor(s.net).MaxBlockSize || p2p.Hash(raw[:block.HashSize]) != id {
 					failures[j] = block.ErrHash
 					continue
 				}
