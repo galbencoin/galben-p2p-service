@@ -44,11 +44,12 @@ const (
 )
 
 type remote struct {
-	id       peer.ID
-	status   p2p.Status
-	failures int
-	latency  time.Duration
-	changed  time.Time
+	id              peer.ID
+	status          p2p.Status
+	failures        int
+	latency         time.Duration
+	latencyMeasured bool
+	changed         time.Time
 }
 
 type TipState string
@@ -449,6 +450,7 @@ func (s *Service) ping(id peer.ID) {
 		} else {
 			r.failures = 0
 			r.latency = result.RTT
+			r.latencyMeasured = true
 		}
 		s.peers[id] = r
 	}
