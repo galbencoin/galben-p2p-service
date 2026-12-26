@@ -6,6 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -19,6 +22,7 @@ import (
 	"galben.org/node/internal/p2p/gossip"
 	"galben.org/node/internal/p2p/transport"
 	"galben.org/node/internal/protocol"
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	lp "github.com/libp2p/go-libp2p/core/protocol"
@@ -97,6 +101,7 @@ type Service struct {
 	progress                                         Progress
 	reconstructions                                  chan struct{}
 	Ledger                                           *ledger.Ledger
+	dirLock                                          io.Closer
 	cfg                                              config.P2P
 	net                                              protocol.NetworkConfig
 	ctx                                              context.Context
@@ -126,21 +131,42 @@ type Service struct {
 	seen                                             map[p2p.Hash]time.Time
 }
 
-func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, raw []byte, clock func() uint64) (*Service, error) {
+func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, raw []byte, clock func() uint64) (result *Service, err error) {
+	if parent == nil {
+		return nil, errors.New("nil service context")
+	}
+	if e := parent.Err(); e != nil {
+		return nil, e
+	}
+	if e := c.Validate(); e != nil {
+		return nil, e
+	}
 	if e := c.P2P.Validate(); e != nil {
 		return nil, e
 	}
 	if e := net.Validate(); e != nil {
 		return nil, e
 	}
-	dir := c.Directory(net.Mode)
-	key, e := discovery.Identity(dir)
+	dir, e := filepath.Abs(c.Directory(net.Mode))
 	if e != nil {
 		return nil, e
+	}
+	if e = os.MkdirAll(dir, 0700); e != nil {
+		return nil, e
+	}
+	// Canonicalize before locking so aliases within this process use one lock.
+	dir, e = filepath.EvalSymlinks(dir)
+	if e != nil {
+		return nil, e
+	}
+	lock, e := vfs.Default.Lock(filepath.Join(dir, "node.lock"))
+	if e != nil {
+		return nil, fmt.Errorf("lock node directory %s: %w", dir, e)
 	}
 	ctx, cancel := context.WithCancel(parent)
 	s := &Service{
 		reconstructions: make(chan struct{}, 4),
+		dirLock:         lock,
 		cfg:             c.P2P,
 		net:             net,
 		ctx:             ctx,
@@ -161,10 +187,16 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 	ok := false
 	defer func() {
 		if !ok {
-			s.Close()
+			err = errors.Join(err, s.Close())
 		}
 	}()
 	s.Ledger, e = ledger.Open(c, net, raw, nil, clock)
+	if e != nil {
+		return nil, e
+	}
+	// The database lock also excludes standalone ledger users before identity
+	// or peer data is modified.
+	key, e := discovery.Identity(dir)
 	if e != nil {
 		return nil, e
 	}
@@ -249,6 +281,9 @@ func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, r
 		}
 	})
 	s.run(s.loop)
+	if e = ctx.Err(); e != nil {
+		return nil, e
+	}
 	ok = true
 	return s, nil
 }
@@ -292,6 +327,9 @@ func (s *Service) Close() error {
 		}
 		if s.Ledger != nil {
 			s.closeErr = errors.Join(s.closeErr, s.Ledger.Close())
+		}
+		if s.dirLock != nil {
+			s.closeErr = errors.Join(s.closeErr, s.dirLock.Close())
 		}
 	})
 	return s.closeErr

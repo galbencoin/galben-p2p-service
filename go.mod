@@ -25,7 +25,6 @@ require (
 	github.com/cockroachdb/crlib v0.0.0-20261124235842-79757bfad8dc // indirect
 	github.com/cockroachdb/errors v1.14.0 // indirect
 	github.com/cockroachdb/logtags v0.0.0-20241215232642-bb51bb14a506 // indirect
-	github.com/cockroachdb/pebble/v2 v2.1.7 // indirect
 	github.com/cockroachdb/redact v1.1.8 // indirect
 	github.com/cockroachdb/swiss v0.0.0-20261218144157-2fbc58d11793 // indirect
 	github.com/cockroachdb/tokenbucket v0.0.0-20250429170803-42689b6311bb // indirect
@@ -164,6 +163,7 @@ require (
 	galben.org/node/internal/storage/disk v0.0.0-20261226131929-651effec662c
 	galben.org/node/internal/transaction v0.0.0-20261226131936-8a52e45781c4
 	galben.org/node/internal/validation v0.0.0-20261226131941-918742c8c329
+	github.com/cockroachdb/pebble/v2 v2.1.7
 	github.com/libp2p/go-libp2p v0.55.0
 	github.com/multiformats/go-multiaddr v0.16.1
 	golang.org/x/time v0.16.0
