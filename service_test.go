@@ -44,7 +44,7 @@ func node(t testing.TB, g *block.Block, now *atomic.Uint64) *Service {
 	port := l.Addr().(*net.TCPAddr).Port
 	l.Close()
 	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_P2P_PORT": fmt.Sprint(port)}))
-	cfg := must(protocol.NewTestNetwork(block.ChainID{1}, g.Hash))
+	cfg := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: block.ChainID{1}, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}
 	cfg.Consensus.BaseDifficulty = 2
 	c.P2P.MaxPendingHeaders = 3
 	s, e := Open(context.Background(), c, cfg, must(g.MarshalBinary()), now.Load)
@@ -110,12 +110,12 @@ func TestNetwork(t *testing.T) {
 	if !bytes.Equal(must(c.Assemble(chain)), raw) {
 		t.Fatal("compact mismatch")
 	}
-	now.Store(300)
+	now.Store(block.MinimumBlockInterval)
 	if e := a.Ledger.Process(); e != nil {
 		t.Fatal(e)
 	}
 	ctx := g.Header.Context(chain)
-	wd := must(transaction.NewGenesisWithdrawal(300, 20, must(ctx.Hash(g.Body[0])), transaction.Recipient{RecipientAddress: identity.Address{19}, Amount: must(monetary.ParseGLB("10"))}))
+	wd := must(transaction.NewGenesisWithdrawal(block.MinimumBlockInterval, 20, must(ctx.Hash(g.Body[0])), transaction.Recipient{RecipientAddress: identity.Address{19}, Amount: must(monetary.ParseGLB("0.1"))}))
 	if r := a.Ledger.Add(wd); r.Status != validation.Valid {
 		t.Fatal(r)
 	}
@@ -124,7 +124,7 @@ func TestNetwork(t *testing.T) {
 	waitFor(t, "chain", func() bool { return b.Ledger.View().Tip() == a.Ledger.View().Tip() })
 	waitFor(t, "mempool", func() bool { return len(b.Ledger.PoolPage(nil)) == 1 })
 	waitFor(t, "gossip", func() bool { return len(a.topics.Block.ListPeers()) > 0 })
-	transfer := must(transaction.NewTransfer(300, 20, k.PublicKey(), transaction.Recipient{RecipientAddress: identity.Address{21}, Amount: must(monetary.ParseGLB("1000"))}, must(monetary.ParseGLB("0.00001"))))
+	transfer := must(transaction.NewTransfer(block.MinimumBlockInterval, 20, k.PublicKey(), transaction.Recipient{RecipientAddress: identity.Address{21}, Amount: must(monetary.ParseGLB("1000"))}, must(monetary.ParseGLB("0.00001"))))
 	if err := ctx.Sign(transfer, k); err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestNetwork(t *testing.T) {
 	txID := must(ctx.Hash(transfer))
 	waitFor(t, "pending funding relay", func() bool { return b.Ledger.PoolRaw(txID) != nil })
 	// The receiver must request this position from a prevalidated pending block.
-	missing := must(transaction.NewGenesisWithdrawal(300, 20, must(ctx.Hash(g.Body[1])), transaction.Recipient{RecipientAddress: identity.Address{22}, Amount: must(monetary.ParseGLB("1"))}))
+	missing := must(transaction.NewGenesisWithdrawal(block.MinimumBlockInterval, 20, must(ctx.Hash(g.Body[1])), transaction.Recipient{RecipientAddress: identity.Address{22}, Amount: must(monetary.ParseGLB("1"))}))
 	if r := a.Ledger.Add(missing); r.Status != validation.Valid {
 		t.Fatal(r)
 	}
@@ -147,7 +147,7 @@ func TestNetwork(t *testing.T) {
 	if b.Ledger.View().Height() != 1 {
 		t.Fatal("early activation")
 	}
-	now.Store(600)
+	now.Store(2 * block.MinimumBlockInterval)
 	waitFor(t, "activation", func() bool { return b.Ledger.View().Tip() == id })
 }
 func TestDifferentGenesis(t *testing.T) {
@@ -171,7 +171,7 @@ func TestDeepNetworkFork(t *testing.T) {
 	extend := func(s *Service, key *identity.PrivateKey, clock *atomic.Uint64, n int) {
 		for range n {
 			mine(t, s, key)
-			clock.Add(300)
+			clock.Add(block.MinimumBlockInterval)
 			if e := s.Ledger.Process(); e != nil {
 				t.Fatal(e)
 			}
@@ -286,7 +286,7 @@ func TestPendingDoesNotSuppressStatus(t *testing.T) {
 	waitFor(t, "connected", func() bool { return a.allowed(b.host.ID()) && b.allowed(a.host.ID()) })
 	waitFor(t, "missing parent", func() bool { return a.MaintenanceError() != nil })
 	raw := mine(t, a, must(identity.GenerateKey()))
-	now.Store(300)
+	now.Store(block.MinimumBlockInterval)
 	waitFor(t, "status while parent missing", func() bool { return b.Ledger.View().Tip() == p2p.Hash(raw[:64]) })
 	if err := a.Close(); err != nil {
 		t.Fatal(err)
@@ -326,7 +326,7 @@ func TestPartialCoverage(t *testing.T) {
 	a, b := node(t, g, &local), node(t, g, &remoteClock)
 	extend := func(n *Service, clock *atomic.Uint64, k *identity.PrivateKey) []byte {
 		raw := mine(t, n, k)
-		clock.Add(300)
+		clock.Add(block.MinimumBlockInterval)
 		if err := n.Ledger.Process(); err != nil {
 			t.Fatal(err)
 		}
@@ -404,7 +404,7 @@ func TestHistoryFifthSource(t *testing.T) {
 	g := must(genesis.CreateGenesisBlock(block.ChainID{1}, 0, must(identity.GenerateKey())))
 	raw := must(g.MarshalBinary())
 	s := &Service{ctx: context.Background(), downloads: make(chan struct{}, 1), peers: make(map[peer.ID]remote)}
-	s.net = must(protocol.NewTestNetwork(block.ChainID{1}, g.Hash))
+	s.net = protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: block.ChainID{1}, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}
 	s.cfg.MaxRequestRetries = 3
 	ids := []peer.ID{"a", "b", "c", "d", "e"}
 	for i, id := range ids {
@@ -842,7 +842,7 @@ func TestDownloadedFrameAdoption(t *testing.T) {
 	if err := f.consume(target.ctx, cursor, disk.ErrClosed); !errors.Is(err, disk.ErrClosed) || releases != 3 {
 		t.Fatal("skipped download retained permit", err)
 	}
-	now.Store(300)
+	now.Store(block.MinimumBlockInterval)
 	if err := producer.Ledger.Process(); err != nil {
 		t.Fatal(err)
 	}
@@ -886,7 +886,7 @@ func BenchmarkHistoricalPasses(b *testing.B) {
 						b.Fatal(err)
 					}
 					decodes++
-					r = v.ValidateBlock(parent, &adopted, 300)
+					r = v.ValidateBlock(parent, &adopted, block.MinimumBlockInterval)
 					validations++
 					if _, err := adopted.MarshalBinary(); err != nil {
 						b.Fatal(err)
@@ -921,7 +921,7 @@ func TestResumeAcrossSources(t *testing.T) {
 	extend := func(n *Service, clock *atomic.Uint64, signer *identity.PrivateKey, count int) {
 		for range count {
 			mine(t, n, signer)
-			clock.Add(300)
+			clock.Add(block.MinimumBlockInterval)
 			if err := n.Ledger.Process(); err != nil {
 				t.Fatal(err)
 			}
