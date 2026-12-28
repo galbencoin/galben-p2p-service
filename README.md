@@ -9,19 +9,66 @@ This repository is an internal Go module of the Galben node (`galben.org/node/in
 - P2P service lifecycle and synchronization progress
 - Block retrieval and request handling
 - Block and transaction broadcasting
+- Mempool synchronization with other peers
+- Mining readiness and diagnostic snapshots
+
+## Lifecycle
+
+`Open` and its variants validate the configuration, lock the network data directory (`node.lock`), open the ledger and then start the P2P host, discovery, gossip and listeners. Only one process can use a data directory at a time.
+
+| Function | Adds |
+| --- | --- |
+| `OpenWithLogger` | A diagnostic logger |
+| `OpenWithBootstrap` | Explicit testnet seeds |
+| `OpenWithDiscovery` | Optional testnet mDNS discovery |
+
+`Close` stops network work first, saves the peer book and then closes the ledger and the directory lock. Repeated calls return the same result. Cancelling the parent context stops the work of the service, but the owner must still call `Close`.
+
+By default the service listens with QUIC v1 and TCP on IPv4 and, when available, IPv6. A peer must complete the status exchange with the same chain ID and genesis within 10 seconds. Until then its other requests are rejected.
+
+## States
+
+| State | Meaning |
+| --- | --- |
+| `Offline` | No accepted peer |
+| `Discovering` | Initial state, looking for peers |
+| `SyncingHeaders` | A peer announced a chain that has not been compared yet |
+| `SyncingBlocks` | Downloading blocks or waiting for a better branch or an activation |
+| `PartialCoverage` | The active chain is usable, but an announced alternative could not be checked |
+| `Synced` | No pending work with the accepted peers |
+| `Stopping` | The service is closing |
+
+`Progress` describes the current target and `TipProgress` lists every distinct alternative. Heights and work announced by peers are claims. Only blocks validated by the local ledger affect chain selection.
+
+`Snapshot` returns the diagnostics used by the public node API, and `MaintenanceError` joins the current background errors.
+
+## Propagation
+
+- `BroadcastTransaction` admits a transaction to the local pool and publishes it. `ErrRelayDeferred` means that the transaction was admitted but not published. Call the function again to retry.
+- `BroadcastBlock` announces a block that the ledger has already validated.
+- Compact announcements are reconstructed from the mempool and from other peers. If more than half of the transactions are missing or reconstruction fails, the service downloads the complete block.
+- The mempool is synchronized with up to three peers every 15 minutes by default.
+
+## Mining readiness
+
+`MiningReady` requires the `Synced` state with an accepted peer, no maintenance error and no block pending activation. The offline exception applies only to a local-only testnet at height zero with no connections.
 
 ## Requirements
 
 - Go 1.27.4 or later, as specified in `go.mod`.
-- The related Galben modules in sibling directories, using the shared Go workspace.
+- The Galben module versions pinned in `go.mod`, from the module cache or a configured proxy. To work on several modules together, add their sibling checkouts to a local Go workspace.
+- The libp2p, multiaddr, Pebble and `golang.org/x/time` modules pinned in `go.mod`.
 
 ## Testing
 
-Run from this repository directory:
+Run both build profiles from this repository directory:
 
 ```sh
 go test ./...
+go test -tags=testnet ./...
 ```
+
+The testnet profile adds the tests for local-only listeners, explicit bootstrap, mDNS and experimental rules. Tests that need IPv6 or multicast interfaces are skipped when the system does not provide them.
 
 ## License
 
