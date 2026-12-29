@@ -17,7 +17,7 @@ type requestKey struct {
 
 type peerBudget struct {
 	status, headers           *rate.Limiter
-	last                      time.Time
+	last, slowUntil           time.Time
 	pending, initial, running bool
 }
 
@@ -111,12 +111,38 @@ func (o *outboundLimits) waitHeaders(ctx context.Context, id peer.ID) error {
 	return limiter.Wait(ctx)
 }
 
+// Slow block transfers affect source preference only, never the fault score.
+func (o *outboundLimits) slowBlock(id peer.ID) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.budget(id).slowUntil = time.Now().Add(10 * time.Minute)
+}
+
+func (o *outboundLimits) blockSources(ids []peer.ID, offset int) []peer.ID {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	now := time.Now()
+	var ready, slow []peer.ID
+	for _, id := range ids {
+		if r := o.budgets[id]; r != nil && now.Before(r.slowUntil) {
+			slow = append(slow, id)
+		} else {
+			ready = append(ready, id)
+		}
+	}
+	if len(ready) > 0 {
+		start := offset % len(ready)
+		ready = append(ready[start:], ready[:start]...)
+	}
+	return append(ready, slow...)
+}
+
 // Only connected peers are polled. Keep budgets across brief reconnects.
 func (o *outboundLimits) sweep() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	for id, b := range o.budgets {
-		if !b.running && time.Since(b.last) > 2*time.Minute {
+		if !b.running && time.Since(b.last) > 2*time.Minute && !time.Now().Before(b.slowUntil) {
 			delete(o.budgets, id)
 		}
 	}

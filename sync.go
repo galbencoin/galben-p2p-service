@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"galben.org/node/internal/block"
+	"galben.org/node/internal/config"
 	"galben.org/node/internal/ledger"
 	"galben.org/node/internal/p2p"
 	chainsync "galben.org/node/internal/p2p/sync"
@@ -502,7 +503,7 @@ func (f *frame) consume(ctx context.Context, cursor *ledger.Branch, failure erro
 }
 
 func (s *Service) download(ctx context.Context, cursor *ledger.Branch, r remote, list []remote, headers []block.Header, hashes []p2p.Hash, progress *Progress, fetch bodyRequest) error {
-	parallel := min(s.cfg.MaxConcurrentBlockDownloads, s.cfg.MaxSyncPeers, max(1, s.cfg.MemoryMiB/272))
+	parallel := min(s.cfg.MaxConcurrentBlockDownloads, s.cfg.MaxSyncPeers, max(1, s.cfg.MemoryMiB/config.MinTransferMiB))
 	for offset := 0; offset < len(hashes); {
 		n := min(parallel, len(hashes)-offset)
 		frames := make([]frame, n)
@@ -543,9 +544,8 @@ func (s *Service) download(ctx context.Context, cursor *ledger.Branch, r remote,
 				failures[j] = ErrNoSource
 				continue
 			}
+			sources = s.outbound.blockSources(sources, i)
 			sources = sources[:min(len(sources), s.cfg.MaxSyncPeers)]
-			start := i % len(sources)
-			sources = append(sources[start:], sources[:start]...)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()

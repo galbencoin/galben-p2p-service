@@ -97,6 +97,7 @@ func (s *Service) TipProgress() map[p2p.Hash]Progress {
 
 type Service struct {
 	outbound                                         outboundLimits
+	pageDownloads                                    chan struct{}
 	logger, syncLogger                               *slog.Logger
 	tips                                             map[p2p.Hash]tipRecord
 	branches                                         map[p2p.Hash]branchProgress
@@ -220,6 +221,7 @@ func OpenWithDiscovery(parent context.Context, c config.Config, net protocol.Net
 		downloads:       make(chan struct{}, c.P2P.MaxConcurrentBlockDownloads),
 		requests:        make(chan struct{}, c.P2P.MaxConcurrentTxRequests),
 		pages:           make(chan struct{}, 32),
+		pageDownloads:   make(chan struct{}, pageConcurrency(c.P2P.DownloadMiBPerSecond)),
 		control:         make(chan struct{}, 16),
 		bulk:            make(chan struct{}, 4),
 		small:           make(chan struct{}, 32),

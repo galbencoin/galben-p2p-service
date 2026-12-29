@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"galben.org/node/internal/block"
+	"galben.org/node/internal/config"
 	"galben.org/node/internal/identity"
 	"galben.org/node/internal/p2p"
 	"galben.org/node/internal/p2p/compact"
@@ -40,7 +41,7 @@ func (s *Service) sources(first peer.ID) []peer.ID {
 			ids = append(ids, r.id)
 		}
 	}
-	return ids
+	return s.outbound.blockSources(ids, 0)
 }
 
 type historyTurn struct {
@@ -125,13 +126,17 @@ func (s *Service) fetch(id p2p.Hash, height uint64, known bool) ([]byte, func(),
 }
 
 func (s *Service) fetchHistory(id p2p.Hash, height uint64, known bool, request blockRequester) ([]byte, func(), error) {
-	ids := s.historyRound(id, height, known)
+	// Preserve round rotation before applying the temporary source preference.
+	ids := s.outbound.blockSources(s.historyRound(id, height, known), 0)
 	var failure error
 	for i := range ids {
 		f, err := s.downloadFrom(s.ctx, id, ids[i:], request)
 		if err == nil {
 			s.clearHistory(id)
 			return f.raw, f.release, nil
+		}
+		if errors.Is(err, p2p.ErrBusy) {
+			return nil, nil, &fetchError{err, ids[:i+1]}
 		}
 		if s.ctx.Err() != nil {
 			s.clearHistory(id)
@@ -183,7 +188,11 @@ func (s *Service) blockRequest(ctx context.Context, id peer.ID, k byte, b []byte
 			return nil, nil, err
 		}
 	case p2p.MessageGetBlockTxs, p2p.MessageGetCompactBlock:
-		_, release, err := s.outbound.reserve(ctx, []peer.ID{id}, k, nil)
+		var global chan struct{}
+		if k == p2p.MessageGetBlockTxs {
+			global = s.pageDownloads
+		}
+		_, release, err := s.outbound.reserve(ctx, []peer.ID{id}, k, global)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -209,6 +218,9 @@ func (s *Service) full(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame, 
 		if err == nil {
 			return f, nil
 		}
+		if errors.Is(err, p2p.ErrBusy) {
+			return frame{}, err
+		}
 		last = err
 	}
 	if ctx.Err() != nil {
@@ -232,8 +244,11 @@ func (s *Service) downloadFrom(ctx context.Context, id p2p.Hash, ids []peer.ID, 
 		i := slices.Index(ids, src)
 		ids[0], ids[i] = ids[i], ids[0]
 	}
+	defer release()
 	raw, free, err := request(ctx, src, p2p.MessageGetBlock, id[:])
-	release()
+	if errors.Is(err, transport.ErrBlockProgress) && ctx.Err() == nil {
+		s.outbound.slowBlock(src)
+	}
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
@@ -243,11 +258,31 @@ func (s *Service) downloadFrom(ctx context.Context, id p2p.Hash, ids []peer.ID, 
 		}
 		return frame{}, err
 	}
-	decoded, err := disk.DecodeFrameWithRules(raw, block.RulesFor(s.net))
-	if err == nil && decoded.Hash() == id && decoded.CheckHash() == nil && (decoded.Header().Height == 0) == (id == s.net.GenesisBlockHash) {
-		return frame{raw: raw, decoded: decoded, release: free}, nil
+	rules := block.RulesFor(s.net)
+	var header block.Header
+	if len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize || header.UnmarshalBinary(raw[block.HashSize:block.HashSize+block.HeaderSize]) != nil || !header.ValidCount(rules) {
+		free()
+		s.host.Fault(src, 50)
+		return frame{}, p2p.ErrInvalid
 	}
-	free()
+	extra := s.host.Memory.Acquire(config.BlockDecodeBytes(len(raw), int(header.TransactionCount)))
+	if extra == nil {
+		free()
+		return frame{}, p2p.ErrBusy
+	}
+	releaseFrame := func() {
+		extra()
+		free()
+	}
+	decoded, err := disk.DecodeFrameWithRules(raw, rules)
+	if ctx.Err() != nil {
+		releaseFrame()
+		return frame{}, ctx.Err()
+	}
+	if err == nil && decoded.Hash() == id && decoded.CheckHash() == nil && (decoded.Header().Height == 0) == (id == s.net.GenesisBlockHash) {
+		return frame{raw: raw, decoded: decoded, release: releaseFrame}, nil
+	}
+	releaseFrame()
 	s.host.Fault(src, 50)
 	return frame{}, p2p.ErrInvalid
 }
@@ -258,6 +293,15 @@ func (s *Service) precheck(b *block.Block) bool {
 }
 func (s *Service) fill(ctx context.Context, c *compact.Candidate, list []compact.Entry, ids []peer.ID) bool {
 	return fillPages(ctx, c, list, ids, s.blockRequest, s.host.Fault)
+}
+
+// Four MiB per page in five seconds with 20% headroom. Share the
+// limit across concurrent reconstructions and start the RPC after admission.
+func pageConcurrency(mib int) int {
+	if mib == 0 {
+		return 8
+	}
+	return min(8, mib)
 }
 
 func fillPages(ctx context.Context, c *compact.Candidate, list []compact.Entry, ids []peer.ID, request func(context.Context, peer.ID, byte, []byte) ([]byte, func(), error), fault func(peer.ID, int)) bool {

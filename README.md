@@ -44,10 +44,10 @@ By default the service listens with QUIC v1 and TCP on IPv4 and, when available,
 
 ## Outbound request limits
 
-- The initial status exchange, periodic refreshes and tip changes share a budget per peer. The service keeps a token for reconnects and combines pending changes into a single update with the latest tip. Brief disconnects preserve the budget.
+- The initial status exchange, periodic refreshes and tip changes share a budget per peer. The service keeps a token for reconnects and combines pending changes into a single update with the latest tip. Brief disconnects preserve the budget. Excess status requests receive a temporary refusal without fault points.
 - Header requests allow a burst of 29 pages per peer and refill at one page every two seconds.
-- Full block downloads share two slots per peer across synchronization, history and retries. The global download limit still applies. When a source is busy, the service tries another eligible source in the current round.
-- Compact blocks and block transaction pages each have eight independent slots per peer across concurrent reconstructions.
+- Full block downloads share two slots per peer across synchronization, history and retries. The global download limit still applies. When a source is busy, the service tries another eligible source in the current round. Sources that fail the full block progress check are tried after other available sources for ten minutes.
+- Compact blocks and block transaction pages each have eight independent slots per peer across concurrent reconstructions. Transaction pages also share a global limit of one slot per configured MiB/s of download capacity, capped at eight. Unlimited downloads use eight slots. The five-second request deadline starts after admission.
 
 ## Propagation
 

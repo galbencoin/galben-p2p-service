@@ -413,7 +413,7 @@ func TestPartialCoverage(t *testing.T) {
 func TestHistoryFifthSource(t *testing.T) {
 	g := must(genesis.CreateGenesisBlock(block.ChainID{1}, 0, must(identity.GenerateKey())))
 	raw := must(g.MarshalBinary())
-	s := &Service{ctx: context.Background(), downloads: make(chan struct{}, 1), peers: make(map[peer.ID]remote)}
+	s := &Service{host: &transport.Transport{Memory: transport.NewBudget(8 << 20)}, ctx: context.Background(), downloads: make(chan struct{}, 1), peers: make(map[peer.ID]remote)}
 	s.net = protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: block.ChainID{1}, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}
 	s.cfg.MaxRequestRetries = 3
 	ids := []peer.ID{"a", "b", "c", "d", "e"}

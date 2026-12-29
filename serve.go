@@ -56,7 +56,9 @@ func (s *Service) handle(st network.Stream, x p2p.Exchange) {
 	end, ok := s.host.Guard.Begin(id, x.Request)
 	if !ok {
 		fail(p2p.ErrorTemporarilyUnavailable)
-		s.host.Fault(id, 20)
+		if x.Request != p2p.MessageStatus {
+			s.host.Fault(id, 20)
+		}
 		return
 	}
 	defer finish()
