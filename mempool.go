@@ -126,11 +126,12 @@ func (s *Service) relayTransaction(ctx context.Context, raw []byte, expected *p2
 	if err != nil {
 		err = fmt.Errorf("%w: publish transaction %x: %w", ErrRelayDeferred, id, err)
 	}
-	// Keep one failure per service. Unrelated successes must not hide it.
+	// Keep one failure per service. Unrelated successes must not hide it. A
+	// remote transaction is published at most once, so no retry could clear it.
 	s.mu.Lock()
 	if err == nil && s.relayID == id {
 		s.relayID, s.relayErr = p2p.ID{}, nil
-	} else if err != nil && !s.closed && s.ctx.Err() == nil {
+	} else if err != nil && expected == nil && !s.closed && s.ctx.Err() == nil {
 		s.relayID, s.relayErr = id, err
 	}
 	s.mu.Unlock()
@@ -229,7 +230,7 @@ func (s *Service) poolFrom(id peer.ID) {
 				e = s.relayTransaction(ctx, raw, &hash, func(data []byte) error {
 					return gossip.Publish(ctx, s.topics.Tx, data)
 				})
-				// Publication failures are local and already recorded above.
+				// Publication failures are local and the peer is not at fault.
 				if errors.Is(e, p2p.ErrInvalid) && !errors.Is(e, ErrRelayDeferred) {
 					s.host.Fault(id, 30)
 				}

@@ -135,6 +135,7 @@ type Service struct {
 	pending                                          map[identity.Address]*rate.Limiter
 	relay                                            *rate.Limiter
 	seen                                             map[p2p.Hash]time.Time
+	claims                                           claimBudget
 }
 
 func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, raw []byte, clock func() uint64) (result *Service, err error) {
@@ -301,17 +302,7 @@ func OpenWithDiscovery(parent context.Context, c config.Config, net protocol.Net
 		DisconnectedF: func(n network.Network, c network.Conn) {
 			s.host.Guard.Remove(c)
 			if len(n.ConnsToPeer(c.RemotePeer())) == 0 {
-				s.mu.Lock()
-				s.disconnect(c.RemotePeer(), "last transport connection closed")
-				delete(s.peers, c.RemotePeer())
-				s.signal()
-				if len(s.peers) == 0 && !s.closed {
-					s.setPhaseLocked(Offline)
-					s.progress = Progress{}
-					s.tips = nil
-					s.lastPool = time.Time{}
-				}
-				s.mu.Unlock()
+				s.forget(c.RemotePeer(), "last transport connection closed")
 			}
 		},
 	})
@@ -440,6 +431,37 @@ func (s *Service) allowed(id peer.ID) bool {
 	_, ok := s.peers[id]
 	return ok && !s.closed
 }
+
+// forget removes the accepted status of a peer without connections.
+func (s *Service) forget(id peer.ID, reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.disconnect(id, reason)
+	delete(s.peers, id)
+	s.signal()
+	if len(s.peers) == 0 && !s.closed {
+		s.setPhaseLocked(Offline)
+		s.progress = Progress{}
+		s.tips = nil
+		s.lastPool = time.Time{}
+	}
+}
+
+// forgetClosed repairs the table if a notification was missed. Transport
+// locks are never taken under mu.
+func (s *Service) forgetClosed() {
+	s.mu.Lock()
+	ids := make([]peer.ID, 0, len(s.peers))
+	for id := range s.peers {
+		ids = append(ids, id)
+	}
+	s.mu.Unlock()
+	for _, id := range ids {
+		if len(s.host.Network().ConnsToPeer(id)) == 0 {
+			s.forget(id, "no transport connection")
+		}
+	}
+}
 func (s *Service) signal() {
 	select {
 	case s.wake <- struct{}{}:
@@ -484,6 +506,11 @@ func (s *Service) register(id peer.ID, st p2p.Status) bool {
 	prioritizeOutbound(&info, s.host.Network().ConnsToPeer(id))
 	s.book.Remember(info)
 	s.signal()
+	// The last connection may have closed before the peer was added. The
+	// transport drops it before notifying, so a later close still removes it.
+	if len(s.host.Network().ConnsToPeer(id)) == 0 {
+		s.forget(id, "connection closed during the status exchange")
+	}
 	return true
 }
 
@@ -620,6 +647,7 @@ func (s *Service) loop() {
 		if previous != current && s.syncLogger != nil {
 			s.syncLogger.Info("Chain tip changed", "height", view.Height())
 		}
+		s.countClaims(current, time.Now())
 		pending := s.Ledger.HasPendingActivation()
 		if previous != current || activation != pending || s.retryDue(time.Now()) {
 			s.signal()
@@ -646,6 +674,7 @@ func (s *Service) loop() {
 			s.mu.Unlock()
 			s.host.Guard.Sweep()
 			s.outbound.sweep()
+			s.forgetClosed()
 			if s.saving.CompareAndSwap(false, true) {
 				s.run(func() {
 					defer s.saving.Store(false)
@@ -679,8 +708,17 @@ func (s *Service) reportSubscription(k byte, err error) {
 
 func (s *Service) MaintenanceError() error {
 	s.mu.Lock()
-	subs := s.subscriptionErr
-	pending, save, syncErr, relay := s.processErr, s.saveErr, s.progress.Err, s.relayErr
+	syncErr, relay := s.progress.Err, s.relayErr
 	s.mu.Unlock()
-	return errors.Join(subs[0], subs[1], pending, save, syncErr, relay, s.Ledger.MaintenanceError())
+	return errors.Join(s.healthError(), syncErr, relay)
+}
+
+// healthError omits remote tips that could not be checked and announcements
+// that were not published. Neither affects the active chain.
+func (s *Service) healthError() error {
+	s.mu.Lock()
+	subs := s.subscriptionErr
+	pending, save := s.processErr, s.saveErr
+	s.mu.Unlock()
+	return errors.Join(subs[0], subs[1], pending, save, s.Ledger.MaintenanceError())
 }

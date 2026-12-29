@@ -51,15 +51,24 @@ By default the service listens with QUIC v1 and TCP on IPv4 and, when available,
 
 ## Propagation
 
-- `BroadcastTransaction` admits a transaction to the local pool and publishes it. `ErrRelayDeferred` means that the transaction was admitted but not published. Call the function again to retry.
+- `BroadcastTransaction` admits a transaction to the local pool and publishes it. `ErrRelayDeferred` means that the transaction was admitted but not published. Call the function again to retry. `MaintenanceError` keeps the last failure of a local submission, but not the failures to relay a transaction received from a peer.
 - `BroadcastBlock` announces a block that the ledger has already validated.
-- Compact announcements are reconstructed from the mempool and from other peers. If more than half of the transactions are missing or reconstruction fails, the service downloads the complete block.
+- Compact announcements are reconstructed from the mempool and from other peers. Each page of missing transactions tries up to three sources, always including the first one. If more than half of the transactions are missing or reconstruction fails, the service downloads the complete block.
 - An announcement that differs from the encoding of the downloaded block is not relayed. The service announces the correct encoding instead and does not penalize the source, which may be another honest relay.
+- Gossip adds 30 penalty points to the peer that sent it if it cannot be decoded, carries a transaction type that is not relayed, or has a block header with an invalid proof of work or producer signature. Failures that depend on the local state add none.
 - The mempool is synchronized with up to three peers every 15 minutes by default.
 
 ## Mining readiness
 
-`MiningReady` requires the `Synced` state with an accepted peer, no maintenance error and no block pending activation. An unverified block that only waits for missing history does not stop mining, and neither does a damaged historical body that waits for a valid copy. The offline exception applies only to a local-only testnet at height zero with no connections.
+`MiningReady` requires the `Synced` state with an accepted peer, no maintenance error and no block pending activation. An unverified block that only waits for missing history does not stop mining, and neither does a damaged historical body that waits for a valid copy or a transaction that was admitted but not published. The offline exception applies only to a local-only testnet at height zero with no connections.
+
+An announced tip without local evidence can pause mining for up to two minutes per hour. The limit covers the whole node, so another tip or a new peer identity does not extend it, and a claim that persists does not start another period. After that, mining continues without the `Synced` state while these conditions hold:
+
+- Another accepted peer announces the active tip or a validated chain that is not better.
+- There is no better validated branch and no local storage failure.
+- The announced tip did not extend the active chain in the last two minutes.
+
+Valid blocks of a side branch are not evidence until the branch has more work than the active chain, because blocks at low heights cost very little. `Progress` and `MaintenanceError` still report the tip.
 
 ## Requirements
 

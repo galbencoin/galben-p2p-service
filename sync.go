@@ -568,8 +568,12 @@ func (s *Service) download(ctx context.Context, cursor *ledger.Branch, r remote,
 			if err == nil {
 				err = s.ctx.Err()
 			}
+			active := s.Ledger.View().Tip()
 			failure = frames[i].consume(ctx, cursor, err)
 			if failure == nil {
+				if tip := s.Ledger.View().Tip(); tip != active && tip == hashes[offset+i] {
+					s.recordProgress(r.status.Tip, time.Now())
+				}
 				progress.ValidatedHeight = max(progress.ValidatedHeight, headers[offset+i].Height)
 				progress.Dependency = p2p.Hash{}
 				s.reportTip(*progress)

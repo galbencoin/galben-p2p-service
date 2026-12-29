@@ -332,8 +332,15 @@ func fillPages(ctx context.Context, c *compact.Candidate, list []compact.Entry, 
 		go func() {
 			defer wg.Done()
 			defer func() { <-slots }()
+			asked := false
 			for i := 0; i < 3 && len(batch) > 0 && ctx.Err() == nil; i++ {
-				id := ids[(start+i)%len(ids)]
+				next := (start + i) % len(ids)
+				// Only the first source is known to have the block.
+				if i == 2 && !asked {
+					next = 0
+				}
+				asked = asked || next == 0
+				id := ids[next]
 				raw, free, e := request(ctx, id, p2p.MessageGetBlockTxs, compact.Request(c.Block.Hash, batch))
 				if e != nil {
 					continue
@@ -436,6 +443,9 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 	if k == p2p.MessageTx {
 		// The gossip validator accepts only a relay decision.
 		ok, err := s.admit(b, nil)
+		if errors.Is(err, p2p.ErrInvalid) {
+			s.host.Fault(src, 30)
+		}
 		return err == nil && ok
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.Ledger.ReconstructionTimeout())
@@ -443,6 +453,8 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 	a := s.Ledger.Arrival()
 	c, e := compact.DecodeWithRules(b, block.RulesFor(s.net))
 	if e != nil || !s.precheck(&c.Block) {
+		// Every relay repeats these checks, which do not depend on local state.
+		s.host.Fault(src, 30)
 		return false
 	}
 	id, h := c.Block.Hash, c.Block.Header

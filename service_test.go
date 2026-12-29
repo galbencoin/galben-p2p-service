@@ -80,7 +80,11 @@ func connect(t *testing.T, a, b *Service, quic bool) {
 }
 func waitFor(t *testing.T, what string, f func() bool) {
 	t.Helper()
-	until := time.Now().Add(10 * time.Second)
+	waitUpTo(t, 10*time.Second, what, f)
+}
+func waitUpTo(t *testing.T, limit time.Duration, what string, f func() bool) {
+	t.Helper()
+	until := time.Now().Add(limit)
 	for !f() {
 		if time.Now().After(until) {
 			t.Fatalf("timeout: %s", what)
@@ -327,7 +331,9 @@ func TestDifferentGenesis(t *testing.T) {
 	}
 	a, b := makeNode(), makeNode()
 	connect(t, a, b, false)
-	waitFor(t, "incompatible TCP peer disconnected", func() bool { return len(a.host.Network().Peers()) == 0 })
+	// Discovery can reconnect until the status budget is empty. The handshake
+	// timeout then closes the last connection after ten seconds.
+	waitUpTo(t, 20*time.Second, "incompatible TCP peer disconnected", func() bool { return len(a.host.Network().Peers()) == 0 })
 	if a.allowed(b.host.ID()) || b.allowed(a.host.ID()) {
 		t.Fatal("wrong genesis accepted")
 	}
@@ -434,6 +440,37 @@ func TestConcurrentPartialPages(t *testing.T) {
 	}
 	if fillPages(context.Background(), c, []compact.Entry{c.Missing[0], c.Missing[0]}, peers, request, func(peer.ID, int) { t.Error("unexpected fault") }) {
 		t.Fatal("duplicate positions")
+	}
+}
+
+// Only the first source has the block. Every page must reach it.
+func TestPagesReachFirstSource(t *testing.T) {
+	raw := must(transaction.Marshal(must(transaction.NewGenesisWithdrawal(0, 20, p2p.ID{1}, transaction.Recipient{RecipientAddress: identity.Address{3}, Amount: must(monetary.ParseGLB("1"))}))))
+	ids := []peer.ID{"origin", "a", "b", "c", "d"}
+	for n := 1; n <= len(ids); n++ {
+		for pages := 1; pages <= 9; pages++ {
+			parts := make([][]byte, pages*p2p.MaxRequestedTransactions)
+			c := &compact.Candidate{Parts: make([][]byte, len(parts))}
+			for i := range parts {
+				parts[i] = raw
+				c.Missing = append(c.Missing, compact.Entry{Index: uint32(i), ID: p2p.ShortID(raw)})
+			}
+			var active atomic.Int32
+			request := func(_ context.Context, id peer.ID, _ byte, b []byte) ([]byte, func(), error) {
+				defer active.Add(-1)
+				if active.Add(1) > 8 {
+					t.Error("too many concurrent pages")
+				}
+				if id != ids[0] {
+					return nil, nil, transport.RemoteError(p2p.ErrorNotFound)
+				}
+				page, err := compact.Respond(b, parts)
+				return page, func() {}, err
+			}
+			if !fillPages(t.Context(), c, c.Missing, ids[:n], request, func(peer.ID, int) { t.Error("unexpected fault") }) {
+				t.Fatal("missing pages", n, pages)
+			}
+		}
 	}
 }
 
@@ -1354,8 +1391,11 @@ func TestInterruptedPoolRelay(t *testing.T) {
 		return nil
 	}
 	err := s.relayTransaction(ctx, raw, &id, publish)
-	if !errors.Is(err, ErrRelayDeferred) || !errors.Is(err, context.Canceled) || !errors.Is(s.MaintenanceError(), context.Canceled) {
+	if !errors.Is(err, ErrRelayDeferred) || !errors.Is(err, context.Canceled) {
 		t.Fatal("missing interruption cause", err)
+	}
+	if err = s.MaintenanceError(); err != nil {
+		t.Fatal("remote relay failure retained", err)
 	}
 	if err = s.relayTransaction(ctx, raw, &id, publish); !errors.Is(err, context.Canceled) || calls != 1 {
 		t.Fatal("canceled request retried", err)
@@ -1363,10 +1403,7 @@ func TestInterruptedPoolRelay(t *testing.T) {
 	if err = s.relayTransaction(s.ctx, raw, &id, publish); err != nil || calls != 1 {
 		t.Fatal("remote duplicate relayed", err)
 	}
-	if !errors.Is(s.MaintenanceError(), context.Canceled) {
-		t.Fatal("duplicate cleared failure")
-	}
-	if err = s.broadcast(wd, publish); err != nil || calls != 2 || errors.Is(s.MaintenanceError(), ErrRelayDeferred) {
+	if err = s.broadcast(wd, publish); err != nil || calls != 2 {
 		t.Fatal("explicit retry failed", err)
 	}
 	if ids := s.Ledger.PoolPage(nil); len(ids) != 1 || ids[0] != id || !bytes.Equal(s.Ledger.PoolRaw(id), raw) {
