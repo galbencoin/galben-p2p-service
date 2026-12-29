@@ -25,6 +25,7 @@ import (
 	"galben.org/node/internal/monetary"
 	"galben.org/node/internal/p2p"
 	"galben.org/node/internal/p2p/compact"
+	"galben.org/node/internal/p2p/gossip"
 	"galben.org/node/internal/p2p/transport"
 	"galben.org/node/internal/protocol"
 	"galben.org/node/internal/storage/disk"
@@ -156,6 +157,169 @@ func TestNetwork(t *testing.T) {
 	now.Store(2 * block.MinimumBlockInterval)
 	waitFor(t, "activation", func() bool { return b.Ledger.View().Tip() == id })
 }
+
+// relayFixture connects source and sink only through relay. The source holds
+// a pending block whose four withdrawals are also in the pool of the relay
+// when known is true.
+func relayFixture(t *testing.T, known bool) (source, relay, sink *Service, raw []byte) {
+	t.Helper()
+	k := must(identity.GenerateKey())
+	chain := block.ChainID{1}
+	g := must(genesis.CreateGenesisBlock(chain, 0, k))
+	now := new(atomic.Uint64)
+	source, relay, sink = node(t, g, now), node(t, g, now), node(t, g, now)
+	first := mine(t, source, k)
+	for _, s := range []*Service{relay, sink} {
+		if r := s.Ledger.Submit(first); r.Status != validation.PendingActivation {
+			t.Fatal(r)
+		}
+	}
+	now.Store(block.MinimumBlockInterval)
+	for _, s := range []*Service{source, relay, sink} {
+		if e := s.Ledger.Process(); e != nil {
+			t.Fatal(e)
+		}
+	}
+	source.host.Guard.Penalize(sink.host.ID(), 100)
+	sink.host.Guard.Penalize(source.host.ID(), 100)
+	connect(t, source, relay, false)
+	connect(t, sink, relay, false)
+	waitFor(t, "status", func() bool {
+		return relay.allowed(source.host.ID()) && relay.allowed(sink.host.ID()) && source.allowed(relay.host.ID()) && sink.allowed(relay.host.ID())
+	})
+	waitFor(t, "gossip", func() bool {
+		return len(relay.topics.Block.ListPeers()) == 2 && len(source.topics.Block.ListPeers()) == 1 && len(sink.topics.Block.ListPeers()) == 1
+	})
+	ctx := g.Header.Context(chain)
+	for i := range 4 {
+		wd := must(transaction.NewGenesisWithdrawal(block.MinimumBlockInterval, 20, must(ctx.Hash(g.Body[0])), transaction.Recipient{RecipientAddress: identity.Address{byte(30 + i)}, Amount: must(monetary.ParseGLB("0.1"))}))
+		if r := source.Ledger.Add(wd); r.Status != validation.Valid {
+			t.Fatal(r)
+		}
+		if known {
+			if r := relay.Ledger.Add(wd); r.Status != validation.Valid {
+				t.Fatal(r)
+			}
+		}
+	}
+	raw = mine(t, source, k)
+	if c := must(compact.Decode(must(compact.Encode(raw)))); len(c.Missing) != 4 {
+		t.Fatal("withdrawals not included", len(c.Missing))
+	}
+	return
+}
+
+// faultFree detects any previous points because 50 in total disconnect a peer.
+func faultFree(s, peer *Service) bool { return !s.host.Guard.Penalize(peer.host.ID(), 49) }
+
+func TestAlteredAnnouncement(t *testing.T) {
+	const payment = p2p.CompactBlockPrefixSize + 4 + 4 + transaction.PrefixSize
+	for _, tc := range []struct {
+		name   string
+		offset int
+		copies int
+	}{{"short ID", -1, 1}, {"concurrent short IDs", -1, 4}, {"embedded payment", payment, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			source, relay, sink, raw := relayFixture(t, true)
+			// GossipSub only forwards to its mesh, which forms on a one-second
+			// heartbeat after the peers join the topic.
+			time.Sleep(2 * time.Second)
+			id := p2p.Hash(raw[:block.HashSize])
+			canonical := must(compact.Encode(raw))
+			sub := must(sink.topics.Block.Subscribe())
+			defer sub.Cancel()
+			for i := range tc.copies {
+				altered := bytes.Clone(canonical)
+				altered[(tc.offset+len(altered))%len(altered)] ^= byte(i + 1)
+				if e := gossip.Publish(source.ctx, source.topics.Block, altered); e != nil {
+					t.Fatal(e)
+				}
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			m, e := sub.Next(ctx)
+			if e != nil {
+				t.Fatal("propagation stopped", e)
+			}
+			if m.ReceivedFrom != relay.host.ID() || !bytes.Equal(m.Data, canonical) {
+				t.Fatal("altered announcement relayed")
+			}
+			for _, s := range []*Service{relay, sink} {
+				if frame, e := s.Ledger.Frame(id); e != nil || !bytes.Equal(frame, raw) {
+					t.Fatal("block not accepted", e)
+				}
+			}
+			if !faultFree(source, relay) || !faultFree(relay, source) || !faultFree(relay, sink) || !faultFree(sink, relay) {
+				t.Fatal("honest peer penalized")
+			}
+			for _, s := range []*Service{source, relay, sink} {
+				if e := s.Close(); e != nil {
+					t.Fatal(e)
+				}
+				if used, duplicate := s.host.Memory.Stats(); used != 0 || duplicate != 0 {
+					t.Fatal(used, duplicate)
+				}
+			}
+		})
+	}
+}
+
+func TestRelayDecision(t *testing.T) {
+	// The relay lacks more than half of the transactions and downloads the block.
+	for _, altered := range []bool{false, true} {
+		source, relay, _, raw := relayFixture(t, false)
+		b := must(compact.Encode(raw))
+		if altered {
+			b[len(b)-1] ^= 1
+		}
+		if relay.validate(t.Context(), source.host.ID(), p2p.MessageCompactBlock, b) == altered {
+			t.Fatal("wrong relay decision, altered:", altered)
+		}
+		if frame, e := relay.Ledger.Frame(p2p.Hash(raw[:block.HashSize])); e != nil || !bytes.Equal(frame, raw) {
+			t.Fatal("block not accepted", e)
+		}
+	}
+}
+
+func TestMismatchedShortID(t *testing.T) {
+	source, relay, _, raw := relayFixture(t, false)
+	hash := p2p.Hash(raw[:block.HashSize])
+	list := must(compact.Decode(must(compact.Encode(raw)))).Missing
+	request := func(list ...compact.Entry) error {
+		_, done, e := relay.host.Request(t.Context(), source.host.ID(), p2p.MessageGetBlockTxs, compact.Request(hash, list))
+		if done != nil {
+			done()
+		}
+		return e
+	}
+	wrong := list[0]
+	wrong.ID[0] ^= 1
+	for range 3 {
+		if e := request(wrong); !errors.Is(e, transport.RemoteError(p2p.ErrorNotFound)) {
+			t.Fatal("mismatch", e)
+		}
+	}
+	if e := request(list...); e != nil {
+		t.Fatal("valid request", e)
+	}
+	// Leave room for two malformed requests before the disconnection at 50.
+	id := relay.host.ID()
+	if source.host.Guard.Penalize(id, 30) {
+		t.Fatal("mismatch penalized")
+	}
+	if e := request(list[1], list[0]); !errors.Is(e, transport.RemoteError(p2p.ErrorInvalidRequest)) {
+		t.Fatal("malformed request", e)
+	}
+	if source.host.Guard.Penalize(id, 0) {
+		t.Fatal("early disconnection")
+	}
+	// The second closes the connection, possibly before the reply is read.
+	if e := request(list[1], list[0]); e == nil {
+		t.Fatal("malformed request accepted")
+	}
+	waitFor(t, "malformed request penalty", func() bool { return source.host.Guard.Penalize(id, 0) })
+}
+
 func TestDifferentGenesis(t *testing.T) {
 	var now atomic.Uint64
 	makeNode := func() *Service {

@@ -16,6 +16,9 @@ func code(err error) byte {
 	switch {
 	case errors.Is(err, p2p.ErrBusy):
 		return p2p.ErrorTemporarilyUnavailable
+	case errors.Is(err, compact.ErrMismatch):
+		// The requester may be relaying altered short IDs in good faith.
+		return p2p.ErrorNotFound
 	case errors.Is(err, p2p.ErrLimit):
 		return p2p.ErrorLimitExceeded
 	case errors.Is(err, transport.RemoteError(p2p.ErrorUnsupportedMessage)):

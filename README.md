@@ -54,6 +54,7 @@ By default the service listens with QUIC v1 and TCP on IPv4 and, when available,
 - `BroadcastTransaction` admits a transaction to the local pool and publishes it. `ErrRelayDeferred` means that the transaction was admitted but not published. Call the function again to retry.
 - `BroadcastBlock` announces a block that the ledger has already validated.
 - Compact announcements are reconstructed from the mempool and from other peers. If more than half of the transactions are missing or reconstruction fails, the service downloads the complete block.
+- An announcement that differs from the encoding of the downloaded block is not relayed. The service announces the correct encoding instead and does not penalize the source, which may be another honest relay.
 - The mempool is synchronized with up to three peers every 15 minutes by default.
 
 ## Mining readiness

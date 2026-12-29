@@ -478,14 +478,23 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 	}
 	sources := s.sources(src)
 	f, e := s.reconstruct(ctx, c, sources)
+	downloaded := false
 	if e != nil && ctx.Err() == nil {
 		c.Parts = nil
 		f, e = s.full(ctx, id, sources)
+		downloaded = true
 	}
 	if e != nil {
 		s.signal()
 		return false
 	}
+	announce := false
+	defer func() {
+		// Start after f.release so the announcement can reuse its memory.
+		if announce {
+			s.run(func() { s.announceCanonical(id) })
+		}
+	}()
 	defer f.release()
 	if ctx.Err() != nil {
 		s.signal()
@@ -505,7 +514,23 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 		s.seen[id] = time.Now()
 	}
 	s.mu.Unlock()
+	// The producer signs neither the mode nor the mode data. Reconstruction
+	// proves both, but a full download only proves the block. Do not relay an
+	// announcement that differs from the accepted block. The source may be
+	// another honest relay, so it receives no fault points.
+	if downloaded {
+		if canonical, e := compact.Encode(f.raw); e != nil || !bytes.Equal(canonical, b) {
+			announce = true
+			return false
+		}
+	}
 	return true
+}
+
+func (s *Service) announceCanonical(id p2p.Hash) {
+	if err := s.BroadcastBlock(id); err != nil && s.ctx.Err() == nil && s.logger != nil {
+		s.logger.Warn("Canonical block announcement failed")
+	}
 }
 
 // BroadcastBlock only announces a locally validated frame.
