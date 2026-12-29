@@ -516,8 +516,8 @@ func (s *Service) download(ctx context.Context, cursor *ledger.Branch, r remote,
 				failures[j] = err
 				continue
 			}
-			// A pruned record still has its header. Only a successful body read
-			// can replace a request, and it must pass the normal adoption checks.
+			// A pruned or damaged record still has its header. Only a successful body
+			// read can replace a request, and it must pass the normal adoption checks.
 			raw, err := s.Ledger.Block(id)
 			if err == nil {
 				if len(raw) < block.FixedSize || len(raw) > block.RulesFor(s.net).MaxBlockSize || p2p.Hash(raw[:block.HashSize]) != id {
@@ -527,7 +527,7 @@ func (s *Service) download(ctx context.Context, cursor *ledger.Branch, r remote,
 				frames[j].raw = raw
 				continue
 			}
-			if !errors.Is(err, disk.ErrMissing) {
+			if !errors.Is(err, disk.ErrMissing) && !errors.Is(err, disk.ErrDamaged) {
 				failures[j] = err
 				continue
 			}

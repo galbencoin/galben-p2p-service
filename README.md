@@ -58,7 +58,7 @@ By default the service listens with QUIC v1 and TCP on IPv4 and, when available,
 
 ## Mining readiness
 
-`MiningReady` requires the `Synced` state with an accepted peer, no maintenance error and no block pending activation. An unverified block that only waits for missing history does not stop mining. The offline exception applies only to a local-only testnet at height zero with no connections.
+`MiningReady` requires the `Synced` state with an accepted peer, no maintenance error and no block pending activation. An unverified block that only waits for missing history does not stop mining, and neither does a damaged historical body that waits for a valid copy. The offline exception applies only to a local-only testnet at height zero with no connections.
 
 ## Requirements
 
