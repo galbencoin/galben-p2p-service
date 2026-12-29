@@ -29,31 +29,46 @@ type branchProgress struct {
 	until  time.Time
 }
 
-func (s *Service) expireBranches(now time.Time) {
+// The caller holds mu and closes the expired cursors after releasing it.
+func (s *Service) expireBranches(now time.Time) (expired []*ledger.Branch) {
 	for id, saved := range s.branches {
 		if !now.Before(saved.until) {
 			delete(s.branches, id)
+			expired = append(expired, saved.cursor)
 		}
+	}
+	return expired
+}
+
+// Closing a cursor waits for the store, so it never runs under mu.
+func closeBranches(cursors []*ledger.Branch) {
+	for _, c := range cursors {
+		c.Close()
 	}
 }
 
+// The caller owns the returned cursor and must pause or close it.
 func (s *Service) takeBranch(id p2p.Hash) branchProgress {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.expireBranches(time.Now())
+	expired := s.expireBranches(time.Now())
 	saved := s.branches[id]
 	delete(s.branches, id)
+	s.mu.Unlock()
+	closeBranches(expired)
 	return saved
 }
 
 func (s *Service) pauseBranch(id p2p.Hash, saved branchProgress) {
+	var closing []*ledger.Branch
+	defer func() { closeBranches(closing) }()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
 	if s.closed || !now.Before(saved.until) {
+		closing = append(closing, saved.cursor)
 		return
 	}
-	s.expireBranches(now)
+	closing = s.expireBranches(now)
 	if s.branches == nil {
 		s.branches = make(map[p2p.Hash]branchProgress)
 	}
@@ -65,6 +80,7 @@ func (s *Service) pauseBranch(id p2p.Hash, saved branchProgress) {
 				oldest = tip
 			}
 		}
+		closing = append(closing, s.branches[oldest].cursor)
 		delete(s.branches, oldest)
 	}
 }
@@ -81,9 +97,11 @@ func (t tipRecord) due(now time.Time) bool {
 }
 
 func (s *Service) retryDue(now time.Time) bool {
+	var expired []*ledger.Branch
+	defer func() { closeBranches(expired) }()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.expireBranches(now)
+	expired = s.expireBranches(now)
 	for _, t := range s.tips {
 		if t.due(now) {
 			return true
@@ -301,7 +319,7 @@ func (s *Service) checkTip(t *tipRecord, r remote, list []remote) {
 		}
 	}
 	if c.Known {
-		s.takeBranch(id)
+		s.takeBranch(id).cursor.Close()
 		t.LinkedHeight = c.Height
 	}
 	t.ValidatedHeight = max(t.ValidatedHeight, c.Height)
@@ -354,6 +372,7 @@ func (s *Service) followWith(ctx context.Context, r remote, list []remote, progr
 		}
 	}
 	reset := func() {
+		saved.cursor.Close()
 		saved = branchProgress{cursor: s.Ledger.Branch()}
 		last, height, resumed = p2p.Hash{}, 0, false
 		progress.LinkedHeight, progress.ValidatedHeight = 0, 0
@@ -366,6 +385,8 @@ func (s *Service) followWith(ctx context.Context, r remote, list []remote, progr
 	defer func() {
 		if result != nil && progress.ValidatedHeight != 0 {
 			s.pauseBranch(r.status.Tip, saved)
+		} else {
+			saved.cursor.Close()
 		}
 	}()
 	for s.allowed(r.id) && s.ctx.Err() == nil {
@@ -566,6 +587,7 @@ func (s *Service) download(ctx context.Context, cursor *ledger.Branch, r remote,
 func (s *Service) recoverParents(ctx context.Context, src peer.ID, h block.Header) bool {
 	ids := s.sources(src)
 	cursor := s.Ledger.Branch()
+	defer cursor.Close()
 	var path []frame
 	defer func() {
 		for _, f := range path {

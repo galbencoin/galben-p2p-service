@@ -96,6 +96,7 @@ func (s *Service) TipProgress() map[p2p.Hash]Progress {
 }
 
 type Service struct {
+	outbound                                         outboundLimits
 	logger, syncLogger                               *slog.Logger
 	tips                                             map[p2p.Hash]tipRecord
 	branches                                         map[p2p.Hash]branchProgress
@@ -283,7 +284,7 @@ func OpenWithDiscovery(parent context.Context, c config.Config, net protocol.Net
 			}
 			s.run(func() {
 				if c.Stat().Direction == network.DirOutbound {
-					s.status(c.RemotePeer())
+					s.queueStatus(c.RemotePeer(), true, true, s.status)
 				}
 				select {
 				case <-ctx.Done():
@@ -380,6 +381,10 @@ func (s *Service) Close() error {
 	s.once.Do(func() {
 		s.mu.Lock()
 		s.closed = true
+		var cursors []*ledger.Branch
+		for _, saved := range s.branches {
+			cursors = append(cursors, saved.cursor)
+		}
 		s.branches = nil
 		s.history = nil
 		s.setPhaseLocked(Stopping)
@@ -387,6 +392,7 @@ func (s *Service) Close() error {
 			s.Ledger.BeginClose()
 		}
 		s.mu.Unlock()
+		closeBranches(cursors)
 		s.cancel()
 		if s.mdns != nil {
 			s.closeErr = s.mdns.Close()
@@ -596,17 +602,14 @@ func (s *Service) loop() {
 			s.signal()
 		}
 		activation = pending
-		if (i+1)%30 == 0 || previous != current {
-			for _, id := range s.host.Network().Peers() {
-				if (i+1)%30 == 0 {
-					s.run(func() { s.ping(id) })
-				}
-				if (i+1)%60 == 0 || previous != current {
-					s.run(func() { s.status(id) })
-				}
+		announce := (i+1)%60 == 0 || previous != current
+		for _, id := range s.host.Network().Peers() {
+			if (i+1)%30 == 0 {
+				s.run(func() { s.ping(id) })
 			}
-			previous = current
+			s.queueStatus(id, announce, false, s.status)
 		}
+		previous = current
 		if (i+1)%s.cfg.MempoolSyncIntervalSeconds == 0 && s.cfg.MempoolSync {
 			s.signal()
 		}
@@ -619,6 +622,7 @@ func (s *Service) loop() {
 			}
 			s.mu.Unlock()
 			s.host.Guard.Sweep()
+			s.outbound.sweep()
 			if s.saving.CompareAndSwap(false, true) {
 				s.run(func() {
 					defer s.saving.Store(false)

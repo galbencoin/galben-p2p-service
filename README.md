@@ -42,6 +42,13 @@ By default the service listens with QUIC v1 and TCP on IPv4 and, when available,
 
 `Snapshot` returns the diagnostics used by the public node API, and `MaintenanceError` joins the current background errors.
 
+## Outbound request limits
+
+- The initial status exchange, periodic refreshes and tip changes share a budget per peer. The service keeps a token for reconnects and combines pending changes into a single update with the latest tip. Brief disconnects preserve the budget.
+- Header requests allow a burst of 29 pages per peer and refill at one page every two seconds.
+- Full block downloads share two slots per peer across synchronization, history and retries. The global download limit still applies. When a source is busy, the service tries another eligible source in the current round.
+- Compact blocks and block transaction pages each have eight independent slots per peer across concurrent reconstructions.
+
 ## Propagation
 
 - `BroadcastTransaction` admits a transaction to the local pool and publishes it. `ErrRelayDeferred` means that the transaction was admitted but not published. Call the function again to retry.
@@ -51,7 +58,7 @@ By default the service listens with QUIC v1 and TCP on IPv4 and, when available,
 
 ## Mining readiness
 
-`MiningReady` requires the `Synced` state with an accepted peer, no maintenance error and no block pending activation. The offline exception applies only to a local-only testnet at height zero with no connections.
+`MiningReady` requires the `Synced` state with an accepted peer, no maintenance error and no block pending activation. An unverified block that only waits for missing history does not stop mining. The offline exception applies only to a local-only testnet at height zero with no connections.
 
 ## Requirements
 

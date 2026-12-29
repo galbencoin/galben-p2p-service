@@ -1012,6 +1012,159 @@ func TestPausedBranchBounds(t *testing.T) {
 	}
 }
 
+// sideBranch extends a node past the alternative depth limit. It returns
+// the frames of a longer competing branch on the same genesis.
+func sideBranch(t *testing.T, g *block.Block, s *Service, now *atomic.Uint64) [][]byte {
+	t.Helper()
+	var clock atomic.Uint64
+	source := node(t, g, &clock)
+	key, other := must(identity.GenerateKey()), must(identity.GenerateKey())
+	var frames [][]byte
+	for i := range config.MaxAlternativeBranchDepth + 3 {
+		frames = append(frames, mine(t, source, other))
+		clock.Add(block.MinimumBlockInterval)
+		if err := source.Ledger.Process(); err != nil {
+			t.Fatal(err)
+		}
+		if i < config.MaxAlternativeBranchDepth+2 {
+			mine(t, s, key)
+		}
+		now.Add(block.MinimumBlockInterval)
+		if err := s.Ledger.Process(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return frames
+}
+
+func pruned(s *Service, raw []byte) bool {
+	_, err := s.Ledger.Block(p2p.Hash(raw[:block.HashSize]))
+	return errors.Is(err, disk.ErrMissing)
+}
+
+func TestPausedBranchHistory(t *testing.T) {
+	g := must(genesis.CreateGenesisBlock(block.ChainID{1}, 0, must(identity.GenerateKey())))
+	var now atomic.Uint64
+	s := node(t, g, &now)
+	frames := sideBranch(t, g, s, &now)
+	pause := func() branchProgress {
+		cursor := s.Ledger.Branch()
+		if err := cursor.Adopt(frames[:1]); err != nil {
+			t.Fatal(err)
+		}
+		return branchProgress{cursor: cursor, until: time.Now().Add(time.Minute)}
+	}
+	tip := p2p.Hash{1}
+	s.pauseBranch(tip, pause())
+	// The background worker runs at least once per second.
+	time.Sleep(1500 * time.Millisecond)
+	if pruned(s, frames[0]) {
+		t.Fatal("paused branch lost its history")
+	}
+	s.takeBranch(tip).cursor.Close()
+	for name, release := range map[string]func(){
+		"expired": func() { s.retryDue(time.Now().Add(tipLifetime)) },
+		"evicted": func() {
+			for i := range maxPausedBranches {
+				s.pauseBranch(p2p.Hash{byte(i + 2)}, branchProgress{until: time.Now().Add(time.Hour)})
+			}
+		},
+		"stale": func() {
+			saved := s.takeBranch(tip)
+			saved.until = time.Now()
+			s.pauseBranch(tip, saved)
+		},
+	} {
+		s.pauseBranch(tip, pause())
+		release()
+		waitFor(t, name, func() bool { return pruned(s, frames[0]) })
+		s.retryDue(time.Now().Add(tipLifetime * 10))
+	}
+}
+
+func TestFinishedBranchRelease(t *testing.T) {
+	g := must(genesis.CreateGenesisBlock(block.ChainID{1}, 0, must(identity.GenerateKey())))
+	var now, clock atomic.Uint64
+	local, source := node(t, g, &now), node(t, g, &clock)
+	sideBranch(t, g, local, &now)
+	first := mine(t, source, must(identity.GenerateKey()))
+	clock.Add(block.MinimumBlockInterval)
+	if err := source.Ledger.Process(); err != nil {
+		t.Fatal(err)
+	}
+	status := source.Ledger.NetworkStatus()
+	r := remote{id: "source", status: status}
+	s := &Service{ctx: local.ctx, Ledger: local.Ledger, cfg: local.cfg, net: local.net, host: local.host, peers: map[peer.ID]remote{"source": r}}
+	headers := func(_ context.Context, _ peer.ID, kind byte, payload []byte) ([]byte, func(), error) {
+		raw, code, release := source.serve(kind, payload)
+		if code != 0 {
+			t.Fatal("header response", code)
+		}
+		return raw, release, nil
+	}
+	fetch := func(_ context.Context, id p2p.Hash, _ []peer.ID, _ bool) (frame, error) {
+		raw, err := source.Ledger.Block(id)
+		return frame{raw: raw}, err
+	}
+	p := Progress{Target: status.Tip, TargetHeight: status.Height}
+	if err := s.followWith(s.ctx, r, []remote{r}, &p, headers, fetch); err != nil || p.ValidatedHeight != 1 || pruned(s, first) {
+		t.Fatal("branch not adopted", err, p)
+	}
+	waitFor(t, "finished branch release", func() bool { return pruned(s, first) })
+}
+
+func TestSlowSyncKeepsArchive(t *testing.T) {
+	g := must(genesis.CreateGenesisBlock(block.ChainID{1}, 0, must(identity.GenerateKey())))
+	var now atomic.Uint64
+	s := node(t, g, &now)
+	frames := sideBranch(t, g, s, &now)
+	cursor := s.Ledger.Branch()
+	defer cursor.Close()
+	for _, raw := range frames {
+		f := frame{raw: raw}
+		if err := f.consume(s.ctx, cursor, nil); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	if status := s.Ledger.NetworkStatus(); status.Tip != p2p.Hash(frames[len(frames)-1][:block.HashSize]) || status.Earliest != 0 {
+		t.Fatal("incomplete archive after synchronization", status.Height, status.Earliest)
+	}
+	for _, raw := range frames {
+		if pruned(s, raw) {
+			t.Fatal("missing active body")
+		}
+	}
+}
+
+func TestMiningWithMissingHistory(t *testing.T) {
+	g := must(genesis.CreateGenesisBlock(block.ChainID{1}, 0, must(identity.GenerateKey())))
+	var now atomic.Uint64
+	local := node(t, g, &now)
+	frames := sideBranch(t, g, local, &now)
+	if r := local.Ledger.Submit(frames[0]); r.Status != validation.Valid {
+		t.Fatal(r)
+	}
+	waitFor(t, "pruned alternative", func() bool { return pruned(local, frames[0]) })
+	if r := local.Ledger.Submit(frames[1]); r.Status != validation.MissingContext {
+		t.Fatal(r)
+	}
+	err := local.Ledger.Process()
+	if !errors.Is(err, ledger.ErrHistoryPending) || local.Ledger.HasPendingActivation() {
+		t.Fatal("missing history not reported", err)
+	}
+	s := &Service{ctx: local.ctx, Ledger: local.Ledger, net: local.net, phase: Synced, peers: map[peer.ID]remote{"source": {}}, processErr: err}
+	if !errors.Is(s.MaintenanceError(), ledger.ErrHistoryPending) || !s.MiningReady(false) {
+		t.Fatal("unverified frame stopped mining", s.MaintenanceError())
+	}
+	for _, failure := range []error{disk.ErrIndex, errors.Join(err, disk.ErrIndex), ledger.ErrHistoryPending} {
+		s.processErr = failure
+		if s.MiningReady(false) {
+			t.Fatal("ignored maintenance error", failure)
+		}
+	}
+}
+
 func TestInterruptedPoolRelay(t *testing.T) {
 	k := must(identity.GenerateKey())
 	chain := block.ChainID{1}

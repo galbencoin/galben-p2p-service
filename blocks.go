@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -126,8 +127,8 @@ func (s *Service) fetch(id p2p.Hash, height uint64, known bool) ([]byte, func(),
 func (s *Service) fetchHistory(id p2p.Hash, height uint64, known bool, request blockRequester) ([]byte, func(), error) {
 	ids := s.historyRound(id, height, known)
 	var failure error
-	for i, src := range ids {
-		f, err := s.downloadBlock(s.ctx, id, src, request)
+	for i := range ids {
+		f, err := s.downloadFrom(s.ctx, id, ids[i:], request)
 		if err == nil {
 			s.clearHistory(id)
 			return f.raw, f.release, nil
@@ -176,6 +177,18 @@ func (l *sourceLog) add(id peer.ID) {
 }
 
 func (s *Service) blockRequest(ctx context.Context, id peer.ID, k byte, b []byte) ([]byte, func(), error) {
+	switch k {
+	case p2p.MessageGetHeaders:
+		if err := s.outbound.waitHeaders(ctx, id); err != nil {
+			return nil, nil, err
+		}
+	case p2p.MessageGetBlockTxs, p2p.MessageGetCompactBlock:
+		_, release, err := s.outbound.reserve(ctx, []peer.ID{id}, k, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer release()
+	}
 	if log, ok := ctx.Value(sourceKey{}).(*sourceLog); ok {
 		log.add(id)
 	}
@@ -189,9 +202,10 @@ func (s *Service) full(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame, 
 	if len(ids) == 0 {
 		return frame{}, ErrNoSource
 	}
+	ids = slices.Clone(ids)
 	var last error
 	for i := 0; i <= s.cfg.MaxRequestRetries && ctx.Err() == nil; i++ {
-		f, err := s.downloadBlock(ctx, id, ids[i%len(ids)], s.blockRequest)
+		f, err := s.downloadFrom(ctx, id, ids[i%len(ids):], s.blockRequest)
 		if err == nil {
 			return f, nil
 		}
@@ -204,17 +218,22 @@ func (s *Service) full(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame, 
 }
 
 func (s *Service) downloadBlock(ctx context.Context, id p2p.Hash, src peer.ID, request blockRequester) (frame, error) {
-	select {
-	case s.downloads <- struct{}{}:
-	case <-ctx.Done():
-		return frame{}, ctx.Err()
-	}
-	if err := ctx.Err(); err != nil {
-		<-s.downloads
+	return s.downloadFrom(ctx, id, []peer.ID{src}, request)
+}
+
+func (s *Service) downloadFrom(ctx context.Context, id p2p.Hash, ids []peer.ID, request blockRequester) (frame, error) {
+	src, release, err := s.outbound.reserve(ctx, ids, p2p.MessageGetBlock, s.downloads)
+	if err != nil {
 		return frame{}, err
 	}
+	// Move the selected source into the attempted prefix of this private
+	// round so an alternate is not retried before the skipped source.
+	if src != ids[0] {
+		i := slices.Index(ids, src)
+		ids[0], ids[i] = ids[i], ids[0]
+	}
 	raw, free, err := request(ctx, src, p2p.MessageGetBlock, id[:])
-	<-s.downloads
+	release()
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}

@@ -33,8 +33,16 @@ func (s *Service) handle(st network.Stream, x p2p.Exchange) {
 	ctx, cancel := context.WithTimeout(s.ctx, s.host.Timeout(x.Request))
 	defer cancel()
 	stream := s.host.Wrap(ctx, st)
+	var end func()
+	finish := func() {
+		if end != nil {
+			end()
+			end = nil
+		}
+	}
 	fail := func(c byte) {
 		p2p.Write(stream, p2p.MessageError, []byte{c})
+		finish()
 		stream.CloseWrite()
 		switch c {
 		case p2p.ErrorLimitExceeded:
@@ -51,7 +59,7 @@ func (s *Service) handle(st network.Stream, x p2p.Exchange) {
 		s.host.Fault(id, 20)
 		return
 	}
-	defer end()
+	defer finish()
 	slots := s.control
 	switch x.Request {
 	case p2p.MessageGetBlockTxs:
@@ -103,6 +111,8 @@ func (s *Service) handle(st network.Stream, x p2p.Exchange) {
 		stream.Reset()
 		return
 	}
+	// The client can reuse its slot as soon as it reads EOF.
+	finish()
 	if stream.CloseWrite() == nil && x.Request == p2p.MessageStatus {
 		status, _ := p2p.ParseStatus(b)
 		s.register(id, status)
