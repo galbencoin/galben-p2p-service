@@ -480,10 +480,31 @@ func (s *Service) register(id peer.ID, st p2p.Status) bool {
 			s.historyReady.Store(true)
 		}
 	}
-	s.book.Remember(s.host.Peerstore().PeerInfo(id))
+	info := s.host.Peerstore().PeerInfo(id)
+	prioritizeOutbound(&info, s.host.Network().ConnsToPeer(id))
+	s.book.Remember(info)
 	s.signal()
 	return true
 }
+
+func prioritizeOutbound(info *peer.AddrInfo, conns []network.Conn) {
+	for _, conn := range conns {
+		if conn.Stat().Direction != network.DirOutbound || conn.IsClosed() {
+			continue
+		}
+		addr := conn.RemoteMultiaddr()
+		addrs := make([]ma.Multiaddr, 1, len(info.Addrs)+1)
+		addrs[0] = addr
+		for _, a := range info.Addrs {
+			if !a.Equal(addr) {
+				addrs = append(addrs, a)
+			}
+		}
+		info.Addrs = addrs
+		return
+	}
+}
+
 func (s *Service) status(id peer.ID) {
 	b, done, e := s.host.Request(s.ctx, id, p2p.MessageStatus, s.Ledger.NetworkStatus().Bytes())
 	if e != nil {
