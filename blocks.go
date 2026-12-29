@@ -492,9 +492,6 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 		return false
 	}
 	r := s.Ledger.Submit(f.raw)
-	if r.Status == validation.Invalid {
-		s.Ledger.Cancel(h, id)
-	}
 	if r.Status != validation.Valid && r.Status != validation.PendingActivation {
 		return false
 	}
