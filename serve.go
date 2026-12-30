@@ -8,6 +8,7 @@ import (
 	"galben.org/node/internal/p2p/compact"
 	chainsync "galben.org/node/internal/p2p/sync"
 	"galben.org/node/internal/p2p/transport"
+	"galben.org/node/internal/storage/disk"
 	"galben.org/node/internal/transaction"
 	"github.com/libp2p/go-libp2p/core/network"
 )
@@ -159,15 +160,7 @@ func (s *Service) serve(k byte, b []byte) ([]byte, byte, func()) {
 		if e != nil {
 			return nil, code(e), free
 		}
-		v := l.View()
-		out, c := chainsync.Serve(v, loc, func(id p2p.Hash) (uint64, bool) {
-			r, e := l.Record(id)
-			if e != nil {
-				return 0, false
-			}
-			h, ok := v.Header(r.Header.Height)
-			return h.Height, ok && h == r.Header
-		})
+		out, c := s.headers(loc, l.Record)
 		return out, c, free
 	case p2p.MessageGetMempool:
 		return p2p.Page(l.PoolPage(b)), 0, free
@@ -210,4 +203,28 @@ func (s *Service) serve(k byte, b []byte) ([]byte, byte, func()) {
 		return nil, code(e), free
 	}
 	return out, 0, free
+}
+
+// headers does not report a failed local read as an unknown hash.
+func (s *Service) headers(loc p2p.Locator, record func(p2p.Hash) (disk.Record, error)) ([]byte, byte) {
+	v := s.Ledger.View()
+	var failure error
+	out, c := chainsync.Serve(v, loc, func(id p2p.Hash) (uint64, bool) {
+		if failure != nil {
+			return 0, false
+		}
+		r, e := record(id)
+		if e != nil {
+			if !errors.Is(e, disk.ErrMissing) {
+				failure = e
+			}
+			return 0, false
+		}
+		h, ok := v.Header(r.Header.Height)
+		return h.Height, ok && h == r.Header
+	})
+	if failure != nil {
+		return nil, p2p.ErrorTemporarilyUnavailable
+	}
+	return out, c
 }

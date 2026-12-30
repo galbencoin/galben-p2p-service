@@ -42,6 +42,16 @@ By default the service listens with QUIC v1 and TCP on IPv4 and, when available,
 
 `Snapshot` returns the diagnostics used by the public node API, and `MaintenanceError` joins the current background errors.
 
+## Header synchronization
+
+- Received headers that already belong to the active chain are skipped. Their blocks are neither read nor validated again.
+- Every other header of a page needs a valid preliminary proof of work before the service requests any body. A page that fails adds 30 penalty points to its sender.
+- A block that breaks the consensus rules adds 50 points to the peer that supplied its header. If the body or the producer signature does not match the header, the points go to the peer that supplied the body instead.
+- A block that is not yet eligible, missing history, a storage failure or a cancellation adds none.
+- When the ledger cannot read a record, a header request receives a temporary refusal instead of a "not found" error.
+
+Testnet nodes with different consensus rules can connect, but they add these points when they exchange a block that one of them rejects. They end up disconnected.
+
 ## Outbound request limits
 
 - The initial status exchange, periodic refreshes and tip changes share a budget per peer. The service keeps a token for reconnects and combines pending changes into a single update with the latest tip. Brief disconnects preserve the budget. Excess status requests receive a temporary refusal without fault points.
@@ -55,7 +65,7 @@ By default the service listens with QUIC v1 and TCP on IPv4 and, when available,
 - `BroadcastBlock` announces a block that the ledger has already validated.
 - Compact announcements are reconstructed from the mempool and from other peers. Each page of missing transactions tries up to three sources, always including the first one. If more than half of the transactions are missing or reconstruction fails, the service downloads the complete block.
 - An announcement that differs from the encoding of the downloaded block is not relayed. The service announces the correct encoding instead and does not penalize the source, which may be another honest relay.
-- Gossip adds 30 penalty points to the peer that sent it if it cannot be decoded, carries a transaction type that is not relayed, or has a block header with an invalid proof of work or producer signature. Failures that depend on the local state add none.
+- Gossip adds 30 penalty points to the peer that sent it if it cannot be decoded, carries a transaction type that is not relayed, or has a block header with an invalid proof of work or producer signature. An announcement that extends an unknown branch follows the rules of header synchronization for its missing ancestors. Failures that depend on the local state add none.
 - The mempool is synchronized with up to three peers every 15 minutes by default.
 
 ## Mining readiness

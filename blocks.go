@@ -11,6 +11,7 @@ import (
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/config"
 	"galben.org/node/internal/identity"
+	"galben.org/node/internal/ledger"
 	"galben.org/node/internal/p2p"
 	"galben.org/node/internal/p2p/compact"
 	"galben.org/node/internal/p2p/gossip"
@@ -28,7 +29,24 @@ var ErrBodyUnavailable = errors.New("requested body unavailable at peer")
 type frame struct {
 	raw     []byte
 	decoded *disk.Frame
+	source  peer.ID
 	release func()
+}
+
+// blame penalizes the peer behind an invalid block. A body that does not match
+// its header says nothing about the peer that supplied the chain, and a local
+// body has no source.
+func (s *Service) blame(chain, source peer.ID, err error) {
+	var invalid *ledger.InvalidBlockError
+	if !errors.As(err, &invalid) {
+		return
+	}
+	if !invalid.Committed {
+		chain = source
+	}
+	if chain != "" {
+		s.host.Fault(chain, 50)
+	}
 }
 
 func (s *Service) sources(first peer.ID) []peer.ID {
@@ -280,7 +298,7 @@ func (s *Service) downloadFrom(ctx context.Context, id p2p.Hash, ids []peer.ID, 
 		return frame{}, ctx.Err()
 	}
 	if err == nil && decoded.Hash() == id && decoded.CheckHash() == nil && (decoded.Header().Height == 0) == (id == s.net.GenesisBlockHash) {
-		return frame{raw: raw, decoded: decoded, release: releaseFrame}, nil
+		return frame{raw: raw, decoded: decoded, source: src, release: releaseFrame}, nil
 	}
 	releaseFrame()
 	s.host.Fault(src, 50)

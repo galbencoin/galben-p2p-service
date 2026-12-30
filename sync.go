@@ -444,6 +444,22 @@ func (s *Service) followWith(ctx context.Context, r remote, list []remote, progr
 			s.host.Fault(r.id, 30)
 			return p2p.ErrInvalid
 		}
+		// The active chain is already validated. Any other header needs
+		// preliminary proof of work before its body is requested.
+		view, known := s.Ledger.View(), 0
+		for known < len(headers) {
+			h, ok := view.Header(headers[known].Height)
+			if !ok || h != headers[known] {
+				break
+			}
+			known++
+		}
+		for i := known; i < len(headers); i++ {
+			if (&block.Block{Hash: hashes[i], Header: headers[i]}).CheckPreliminaryPoW(s.net.Consensus) != nil {
+				s.host.Fault(r.id, 30)
+				return p2p.ErrInvalid
+			}
+		}
 		if height != 0 && (headers[0].PreviousBlockHash != last || headers[0].Height != height+1) {
 			if resumed {
 				reset()
@@ -455,9 +471,11 @@ func (s *Service) followWith(ctx context.Context, r remote, list []remote, progr
 		saved.linked = hashes[len(hashes)-1]
 		saved.height = headers[len(headers)-1].Height
 		progress.LinkedHeight = saved.height
-		s.set(SyncingBlocks)
+		if known < len(headers) {
+			s.set(SyncingBlocks)
+		}
 		before := progress.ValidatedHeight
-		err := s.download(ctx, saved.cursor, r, list, headers, hashes, progress, fetch)
+		err := s.download(ctx, saved.cursor, r, list, headers[known:], hashes[known:], progress, fetch)
 		if progress.ValidatedHeight > before {
 			saved.until = time.Now().Add(tipLifetime)
 		}
@@ -568,8 +586,9 @@ func (s *Service) download(ctx context.Context, cursor *ledger.Branch, r remote,
 			if err == nil {
 				err = s.ctx.Err()
 			}
-			active := s.Ledger.View().Tip()
+			active, source := s.Ledger.View().Tip(), frames[i].source
 			failure = frames[i].consume(ctx, cursor, err)
+			s.blame(r.id, source, failure)
 			if failure == nil {
 				if tip := s.Ledger.View().Tip(); tip != active && tip == hashes[offset+i] {
 					s.recordProgress(r.status.Tip, time.Now())
@@ -635,13 +654,20 @@ func (s *Service) recoverParents(ctx context.Context, src peer.ID, h block.Heade
 		if e != nil || parent.Height != h.Height-1 {
 			return false
 		}
+		// The announced block only proves its own work.
+		if (&block.Block{Hash: id, Header: parent}).CheckPreliminaryPoW(s.net.Consensus) != nil {
+			s.host.Fault(src, 30)
+			return false
+		}
 		h = parent
 	}
 	for i := len(path) - 1; i >= 0; i-- {
 		if ctx.Err() != nil {
 			return false
 		}
+		source := path[i].source
 		if e := path[i].consume(ctx, cursor, nil); e != nil {
+			s.blame(src, source, e)
 			return false
 		}
 	}
