@@ -41,15 +41,30 @@ func must[T any](v T, e error) T {
 	}
 	return v
 }
+
+// freePort returns a port that is available for both TCP and QUIC.
+func freePort(t testing.TB) int {
+	t.Helper()
+	for range 20 {
+		l := must(net.Listen("tcp4", "0.0.0.0:0"))
+		port := l.Addr().(*net.TCPAddr).Port
+		u, e := net.ListenPacket("udp4", fmt.Sprintf("0.0.0.0:%d", port))
+		l.Close()
+		if e == nil {
+			u.Close()
+			return port
+		}
+	}
+	t.Fatal("no free TCP/UDP port")
+	return 0
+}
 func node(t testing.TB, g *block.Block, now *atomic.Uint64) *Service {
 	t.Helper()
 	return nodeWithLogger(t, g, now, nil)
 }
 func nodeWithLogger(t testing.TB, g *block.Block, now *atomic.Uint64, logger *slog.Logger) *Service {
 	t.Helper()
-	l := must(net.Listen("tcp4", "127.0.0.1:0"))
-	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
+	port := freePort(t)
 	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_P2P_PORT": fmt.Sprint(port)}))
 	cfg := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: block.ChainID{1}, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}
 	cfg.Consensus.BaseDifficulty = 2

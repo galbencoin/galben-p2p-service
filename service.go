@@ -613,6 +613,10 @@ func (s *Service) processPending(periodic bool) {
 			}
 		}()
 		err := s.Ledger.Process()
+		// A block that arrived before its time was not relayed then.
+		for _, id := range s.Ledger.Promoted() {
+			s.run(func() { s.announceCanonical(id) })
+		}
 		s.mu.Lock()
 		recovered := s.processErr != nil && err == nil
 		if s.logger != nil && err != nil && s.processErr == nil && !errors.Is(err, ledger.ErrHistoryPending) {

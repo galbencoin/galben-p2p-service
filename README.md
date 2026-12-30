@@ -66,11 +66,13 @@ Testnet nodes with different consensus rules can connect, but they add these poi
 - Compact announcements are reconstructed from the mempool and from other peers. Each page of missing transactions tries up to three sources, always including the first one. If more than half of the transactions are missing or reconstruction fails, the service downloads the complete block.
 - An announcement that differs from the encoding of the downloaded block is not relayed. The service announces the correct encoding instead and does not penalize the source, which may be another honest relay.
 - Gossip adds 30 penalty points to the peer that sent it if it cannot be decoded, carries a transaction type that is not relayed, or has a block header with an invalid proof of work or producer signature. An announcement that extends an unknown branch follows the rules of header synchronization for its missing ancestors. Failures that depend on the local state add none.
+- An announced block that breaks the consensus rules adds 50 points to the peer that sent it, or to the peer that supplied a body that does not match the header. Its hash is remembered, so another encoding of the same block is not validated again.
+- A block whose timestamp is too far ahead of the local clock is kept but not relayed. The service announces it once, when the clock accepts it and the block is valid.
 - The mempool is synchronized with up to three peers every 15 minutes by default.
 
 ## Mining readiness
 
-`MiningReady` requires the `Synced` state with an accepted peer, no maintenance error and no block pending activation. An unverified block that only waits for missing history does not stop mining, and neither does a damaged historical body that waits for a valid copy or a transaction that was admitted but not published. The offline exception applies only to a local-only testnet at height zero with no connections.
+`MiningReady` requires the `Synced` state with an accepted peer, no maintenance error and no pending block that can replace the active tip. A pending block with less work than the tip, or with the same work and height, does not stop mining. An unverified block that only waits for missing history does not stop mining, and neither does a damaged historical body that waits for a valid copy or a transaction that was admitted but not published. The offline exception applies only to a local-only testnet at height zero with no connections.
 
 An announced tip without local evidence can pause mining for up to two minutes per hour. The limit covers the whole node, so another tip or a new peer identity does not extend it, and a claim that persists does not start another period. After that, mining continues without the `Synced` state while these conditions hold:
 

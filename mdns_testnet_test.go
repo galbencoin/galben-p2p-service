@@ -52,9 +52,7 @@ func TestMDNSNetwork(t *testing.T) {
 	netConfig := protocol.NetworkConfig{Mode: protocol.TestNetwork, ChainID: block.ChainID{1}, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 2, DifficultyGrowthInterval: 105120}}
 	raw := must(g.MarshalBinary())
 	cfg := func() config.Config {
-		l := must(net.Listen("tcp4", net.JoinHostPort(ip, "0")))
-		port := l.Addr().(*net.TCPAddr).Port
-		l.Close()
+		port := freePort(t)
 		return must(config.Load(map[string]string{
 			"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4",
 			"GALBEN_P2P_PORT": fmt.Sprint(port), "GALBEN_P2P_LISTEN_ADDRESS": ip,

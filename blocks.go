@@ -532,18 +532,16 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 	}
 	r := s.Ledger.Submit(f.raw)
 	if r.Status != validation.Valid && r.Status != validation.PendingActivation {
+		// A deferred block is announced after its promotion. An invalid one
+		// never changes. Other encodings must not repeat the validation.
+		var invalid *ledger.InvalidBlockError
+		if r.Status == validation.PendingValidation || errors.As(r.Err, &invalid) && invalid.Committed {
+			s.remember(id)
+		}
+		s.blame(src, f.source, r.Err)
 		return false
 	}
-	s.mu.Lock()
-	for hash, when := range s.seen {
-		if time.Since(when) >= 30*time.Minute {
-			delete(s.seen, hash)
-		}
-	}
-	if len(s.seen) < 4096 {
-		s.seen[id] = time.Now()
-	}
-	s.mu.Unlock()
+	s.remember(id)
 	// The producer signs neither the mode nor the mode data. Reconstruction
 	// proves both, but a full download only proves the block. Do not relay an
 	// announcement that differs from the accepted block. The source may be
@@ -555,6 +553,20 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 		}
 	}
 	return true
+}
+
+// remember skips later announcements of a block that needs no more work.
+func (s *Service) remember(id p2p.Hash) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for hash, when := range s.seen {
+		if time.Since(when) >= 30*time.Minute {
+			delete(s.seen, hash)
+		}
+	}
+	if len(s.seen) < 4096 {
+		s.seen[id] = time.Now()
+	}
 }
 
 func (s *Service) announceCanonical(id p2p.Hash) {

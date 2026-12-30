@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -27,9 +26,7 @@ import (
 // nodeAt matches node, with a data directory that the test can reach.
 func nodeAt(t *testing.T, dir string, g *block.Block, now *atomic.Uint64) *Service {
 	t.Helper()
-	l := must(net.Listen("tcp4", "127.0.0.1:0"))
-	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
+	port := freePort(t)
 	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": dir, "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_P2P_PORT": fmt.Sprint(port)}))
 	cfg := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: block.ChainID{1}, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 2, DifficultyGrowthInterval: 105120}}
 	s := must(Open(context.Background(), c, cfg, must(g.MarshalBinary()), now.Load))

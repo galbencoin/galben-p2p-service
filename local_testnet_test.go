@@ -21,9 +21,7 @@ import (
 
 func localService(t *testing.T, g *block.Block, ip string) *Service {
 	t.Helper()
-	l := must(net.Listen("tcp4", "127.0.0.1:0"))
-	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
+	port := freePort(t)
 	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_P2P_PORT": fmt.Sprint(port), "GALBEN_P2P_LOCAL_ONLY": "true", "GALBEN_P2P_LISTEN_ADDRESS": ip}))
 	netConfig := protocol.NetworkConfig{Mode: protocol.TestNetwork, ChainID: block.ChainID{1}, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 2, DifficultyGrowthInterval: 105120}}
 	s, err := Open(context.Background(), c, netConfig, must(g.MarshalBinary()), nil)

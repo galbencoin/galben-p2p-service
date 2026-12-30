@@ -232,6 +232,8 @@ func (s *Service) synchronize() {
 	current := s.Ledger.View()
 	active := current.Tip()
 	delete(next, active)
+	// The ledger may read the store, so ask before taking mu.
+	pending := s.Ledger.HasPendingActivation()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -278,7 +280,7 @@ func (s *Service) synchronize() {
 			s.phase = SyncingHeaders
 		}
 	}
-	if s.Ledger.HasPendingActivation() {
+	if pending {
 		s.phase = SyncingBlocks
 	}
 	phase := s.phase
