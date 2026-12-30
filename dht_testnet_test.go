@@ -1,5 +1,7 @@
 //go:build testnet
 
+// Discovery of peers through the DHT.
+
 package service
 
 import (

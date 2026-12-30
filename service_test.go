@@ -1,3 +1,5 @@
+// Main behavior of the service: synchronization, relay, history and shutdown.
+
 package service
 
 import (

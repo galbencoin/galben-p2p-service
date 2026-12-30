@@ -10,11 +10,14 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
+// ConnectionInfo describes one transport connection.
 type ConnectionInfo struct {
 	Direction     string
 	RemoteAddress string
 }
 
+// PeerInfo describes a connected peer. Compatible means that it completed the
+// status exchange.
 type PeerInfo struct {
 	ID                string
 	Connections       []ConnectionInfo
@@ -26,6 +29,7 @@ type PeerInfo struct {
 	LatencyMeasured   bool
 }
 
+// Snapshot is a diagnostic view of the service.
 type Snapshot struct {
 	PeerID           string
 	ListenAddresses  []string

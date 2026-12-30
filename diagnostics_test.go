@@ -1,3 +1,5 @@
+// Consistency of the diagnostic snapshot.
+
 package service
 
 import (

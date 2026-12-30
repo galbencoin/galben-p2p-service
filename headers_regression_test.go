@@ -1,3 +1,5 @@
+// Invalid headers and blocks, and the peer that is penalized.
+
 package service
 
 import (

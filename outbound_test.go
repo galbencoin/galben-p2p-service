@@ -1,3 +1,5 @@
+// Limits of the requests sent to other peers.
+
 package service
 
 import (

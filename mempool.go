@@ -17,6 +17,8 @@ import (
 	"golang.org/x/time/rate"
 )
 
+// ErrRelayDeferred reports a transaction that is in the local pool but has
+// not been published. Submitting it again retries the publication.
 var ErrRelayDeferred = errors.New("transaction admitted but relay deferred")
 
 func (s *Service) admit(raw []byte, expected *p2p.ID) (bool, error) {
@@ -25,6 +27,9 @@ func (s *Service) admit(raw []byte, expected *p2p.ID) (bool, error) {
 	return ok, err
 }
 
+// admitForRelay adds a transaction to the pool and decides whether to relay
+// it. The expected identifier comes from the page of a peer, and local marks
+// a submission of this node.
 func (s *Service) admitForRelay(raw []byte, expected *p2p.ID, local bool) (p2p.ID, bool, error) {
 	var id p2p.ID
 	tx, err := transaction.Unmarshal(raw)
@@ -37,6 +42,7 @@ func (s *Service) admitForRelay(raw []byte, expected *p2p.ID, local bool) (p2p.I
 		if err != nil {
 			return id, false, fmt.Errorf("%w: hash transaction: %w", p2p.ErrInvalid, err)
 		}
+		// The peer sent a transaction other than the requested one.
 		if expected != nil && id != *expected {
 			return id, false, p2p.ErrInvalid
 		}
@@ -56,12 +62,15 @@ func (s *Service) admitForRelay(raw []byte, expected *p2p.ID, local bool) (p2p.I
 			}
 		}
 	}
+	// The same transaction is already in the pool. Check that it is still
+	// valid.
 	if stored != nil {
 		if !bytes.Equal(stored, raw) {
 			return id, false, p2p.ErrInvalid
 		}
 		r = s.Ledger.CheckTransaction(tx)
 	}
+	// Limit the relay of transactions that nobody can include yet.
 	if r.Status == validation.PendingFunding {
 		var a identity.Address
 		switch t := tx.(type) {
@@ -91,10 +100,13 @@ func (s *Service) admitForRelay(raw []byte, expected *p2p.ID, local bool) (p2p.I
 	}
 	return id, r.Status == validation.Valid, r.Err
 }
+
+// BroadcastTransaction admits a transaction and publishes it.
 func (s *Service) BroadcastTransaction(tx transaction.Transaction) error {
 	return s.broadcast(tx, func(raw []byte) error { return gossip.Publish(s.ctx, s.topics.Tx, raw) })
 }
 
+// broadcast is BroadcastTransaction with a replaceable publication.
 func (s *Service) broadcast(tx transaction.Transaction, publish func([]byte) error) error {
 	raw, e := transaction.Marshal(tx)
 	if e != nil {
@@ -138,6 +150,7 @@ func (s *Service) relayTransaction(ctx context.Context, raw []byte, expected *p2
 	return err
 }
 
+// syncPool starts a mempool synchronization if it is time for one.
 func (s *Service) syncPool(list []remote) {
 	s.startPoolSync(list, s.poolFrom)
 }
@@ -172,6 +185,8 @@ func (s *Service) startPoolSync(list []remote, from func(peer.ID)) {
 	s.lastPool = now
 }
 
+// finishPoolSync ends a round and schedules another if it was requested
+// meanwhile.
 func (s *Service) finishPoolSync() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -184,10 +199,12 @@ func (s *Service) finishPoolSync() {
 	}
 }
 
+// poolFrom goes through the mempool of a peer and requests what is missing.
 func (s *Service) poolFrom(id peer.ID) {
 	ctx, cancel := context.WithTimeout(s.ctx, time.Duration(s.cfg.MempoolSyncIntervalSeconds)*time.Second)
 	defer cancel()
 	var cursor []byte
+	// Stay below the limits that the peer applies to our requests.
 	limit := rate.NewLimiter(90, 8)
 	pages := rate.NewLimiter(9, 1)
 	for s.allowed(id) && ctx.Err() == nil {
@@ -237,6 +254,7 @@ func (s *Service) poolFrom(id peer.ID) {
 			}()
 		}
 		group.Wait()
+		// A short page is the last one.
 		if len(ids) < p2p.MaxMempoolIDsPerMessage {
 			return
 		}

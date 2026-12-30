@@ -10,17 +10,22 @@ import (
 	"golang.org/x/time/rate"
 )
 
+// requestKey counts the active requests of one type to one peer.
 type requestKey struct {
 	id   peer.ID
 	kind byte
 }
 
+// peerBudget limits the requests sent to a peer, so that it does not penalize
+// us.
 type peerBudget struct {
 	status, headers           *rate.Limiter
 	last, slowUntil           time.Time
 	pending, initial, running bool
 }
 
+// outboundLimits coordinates the requests sent by the whole service. The
+// changed channel is closed when a slot becomes free.
 type outboundLimits struct {
 	mu      sync.Mutex
 	active  map[requestKey]int
@@ -38,6 +43,7 @@ func (o *outboundLimits) reserve(ctx context.Context, ids []peer.ID, kind byte, 
 	if kind == p2p.MessageGetBlock {
 		limit = 2
 	}
+	// Look for a free slot, or wait until something is released.
 	for {
 		o.mu.Lock()
 		if err := ctx.Err(); err != nil {
@@ -74,6 +80,7 @@ func (o *outboundLimits) reserve(ctx context.Context, ids []peer.ID, kind byte, 
 	}
 }
 
+// release frees a slot and wakes the requests that are waiting.
 func (o *outboundLimits) release(key requestKey, global chan struct{}) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -104,6 +111,7 @@ func (o *outboundLimits) budget(id peer.ID) *peerBudget {
 	return b
 }
 
+// waitHeaders waits until another page of headers can be requested.
 func (o *outboundLimits) waitHeaders(ctx context.Context, id peer.ID) error {
 	o.mu.Lock()
 	limiter := o.budget(id).headers
@@ -118,6 +126,8 @@ func (o *outboundLimits) slowBlock(id peer.ID) {
 	o.budget(id).slowUntil = time.Now().Add(10 * time.Minute)
 }
 
+// blockSources rotates the sources by offset to spread the downloads, and
+// moves the slow ones to the end.
 func (o *outboundLimits) blockSources(ids []peer.ID, offset int) []peer.ID {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -137,6 +147,7 @@ func (o *outboundLimits) blockSources(ids []peer.ID, offset int) []peer.ID {
 	return append(ready, slow...)
 }
 
+// sweep removes the budgets of peers that have been inactive for two minutes.
 // Only connected peers are polled. Keep budgets across brief reconnects.
 func (o *outboundLimits) sweep() {
 	o.mu.Lock()

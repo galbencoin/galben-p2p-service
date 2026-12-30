@@ -1,5 +1,7 @@
 //go:build testnet
 
+// Synchronization of a chain with several pages of headers.
+
 package service
 
 import (

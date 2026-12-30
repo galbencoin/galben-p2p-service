@@ -1,5 +1,7 @@
 //go:build testnet
 
+// Connection of two services through an explicit seed.
+
 package service
 
 import (

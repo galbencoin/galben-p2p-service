@@ -1,3 +1,5 @@
+// Conditions that allow or pause mining.
+
 package service
 
 import (

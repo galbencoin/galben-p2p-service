@@ -1,3 +1,5 @@
+// Memory budget, concurrency and choice of download sources.
+
 package service
 
 import (

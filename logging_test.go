@@ -1,3 +1,5 @@
+// Log messages for state changes and peers.
+
 package service
 
 import (

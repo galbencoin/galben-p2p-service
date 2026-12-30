@@ -1,3 +1,5 @@
+// Repair of damaged bodies with copies from other peers.
+
 package service
 
 import (

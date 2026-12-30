@@ -1,5 +1,7 @@
 //go:build testnet
 
+// Synchronization and relay with experimental rules.
+
 package service
 
 import (

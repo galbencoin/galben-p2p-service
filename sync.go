@@ -17,8 +17,10 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
+// tipLifetime is how long the result of a check or a paused branch is kept.
 const tipLifetime = 15 * time.Minute
 
+// maxPausedBranches limits the validated states kept in memory.
 const maxPausedBranches = 2
 
 // A paused cursor owns its base and validated view, never network buffers.
@@ -59,6 +61,8 @@ func (s *Service) takeBranch(id p2p.Hash) branchProgress {
 	return saved
 }
 
+// pauseBranch saves a cursor so that the next attempt continues from there.
+// If there are too many, it closes the oldest one.
 func (s *Service) pauseBranch(id p2p.Hash, saved branchProgress) {
 	var closing []*ledger.Branch
 	defer func() { closeBranches(closing) }()
@@ -86,6 +90,7 @@ func (s *Service) pauseBranch(id p2p.Hash, saved branchProgress) {
 	}
 }
 
+// tipRecord holds the result of checking an announced tip and its next retry.
 type tipRecord struct {
 	Progress
 	base             p2p.Hash
@@ -93,10 +98,12 @@ type tipRecord struct {
 	delay            time.Duration
 }
 
+// due reports whether the record has expired or must be retried.
 func (t tipRecord) due(now time.Time) bool {
 	return !now.Before(t.expires) || !t.NextRetry.IsZero() && !now.Before(t.NextRetry)
 }
 
+// retryDue reports whether any tip needs another attempt.
 func (s *Service) retryDue(now time.Time) bool {
 	var expired []*ledger.Branch
 	defer func() { closeBranches(expired) }()
@@ -111,6 +118,8 @@ func (s *Service) retryDue(now time.Time) bool {
 	return false
 }
 
+// reusable reports whether the previous result still applies, which avoids
+// checking the same tip again in every round.
 func (t tipRecord) reusable(now time.Time, base p2p.Hash, list []remote) bool {
 	if t.checked.IsZero() || t.base != base || t.due(now) {
 		return false
@@ -120,6 +129,8 @@ func (t tipRecord) reusable(now time.Time, base p2p.Hash, list []remote) bool {
 			if !r.changed.After(t.checked) {
 				continue
 			}
+			// After a failure, a new announcement can offer the data that was
+			// missing.
 			canServe := r.status.Earliest <= t.TargetHeight && r.status.Height >= t.TargetHeight
 			if r.status.Tip == t.Target || t.State == BetterPending || t.Dependency != t.Target || canServe || errors.Is(t.Err, ledger.ErrHistoryPending) {
 				return false
@@ -129,6 +140,7 @@ func (t tipRecord) reusable(now time.Time, base p2p.Hash, list []remote) bool {
 	return true
 }
 
+// failed records an error, its sources and the time of the next attempt.
 func (t *tipRecord) failed(now time.Time, err error) {
 	t.Err = err
 	var fetch *fetchError
@@ -216,6 +228,7 @@ func (s *Service) synchronize() {
 			return
 		}
 		id := r.status.Tip
+		// Peers often announce the same tip. Check each one only once.
 		if _, seen := next[id]; seen || id == s.Ledger.View().Tip() {
 			continue
 		}
@@ -235,6 +248,7 @@ func (s *Service) synchronize() {
 	// The ledger may read the store, so ask before taking mu.
 	pending := s.Ledger.HasPendingActivation()
 	s.mu.Lock()
+	// Publish the result only if the service is still running.
 	if s.closed {
 		s.mu.Unlock()
 		return
@@ -250,6 +264,7 @@ func (s *Service) synchronize() {
 	s.phase = Synced
 	s.progress = Progress{ValidatedHeight: current.Height(), LocalHeight: current.Height()}
 	var matched []remote
+	// Classify each peer by the result of its tip.
 	for _, p := range s.peers {
 		id := p.status.Tip
 		if id == active {
@@ -274,6 +289,7 @@ func (s *Service) synchronize() {
 			}
 		}
 	}
+	// The active tip changed during the round, so run another one.
 	if current != base || s.Ledger.View() != current {
 		s.signal()
 		if s.phase != SyncingBlocks {
@@ -289,11 +305,14 @@ func (s *Service) synchronize() {
 	if phase == PartialCoverage {
 		list = matched
 	}
+	// Synchronize the mempool only with peers on a known chain.
 	if phase == Synced || phase == PartialCoverage {
 		s.syncPool(list)
 	}
 }
 
+// checkTip compares an announced tip with the active chain, downloading its
+// branch if it is unknown.
 func (s *Service) checkTip(t *tipRecord, r remote, list []remote) {
 	id := r.status.Tip
 	t.Progress = Progress{Target: id, TargetHeight: r.status.Height, Dependency: id, State: Announced, LocalHeight: s.Ledger.View().Height()}
@@ -302,6 +321,7 @@ func (s *Service) checkTip(t *tipRecord, r remote, list []remote) {
 	if errors.Is(err, disk.ErrMissing) && !c.Known {
 		log := &sourceLog{seen: make(map[peer.ID]bool)}
 		ctx := context.WithValue(s.ctx, sourceKey{}, log)
+		// Try each peer that announces this tip.
 		for _, src := range list {
 			if src.status.Tip != id {
 				continue
@@ -341,6 +361,7 @@ func (s *Service) checkTip(t *tipRecord, r remote, list []remote) {
 	t.State, t.Dependency, t.delay = NotBetter, p2p.Hash{}, 0
 }
 
+// reportTip publishes the progress of the current target.
 func (s *Service) reportTip(p Progress) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -349,12 +370,16 @@ func (s *Service) reportTip(p Progress) {
 	}
 }
 
+// follow downloads and validates the branch announced by a peer.
 func (s *Service) follow(ctx context.Context, r remote, list []remote, progress *Progress) error {
 	return s.followWith(ctx, r, list, progress, s.blockRequest, s.fetchBody)
 }
 
+// bodyRequest obtains the body of a block from one of the given sources.
 type bodyRequest func(context.Context, p2p.Hash, []peer.ID, bool) (frame, error)
 
+// fetchBody uses compact blocks near the tip, where the mempool probably has
+// most of the transactions, and full blocks for the rest.
 func (s *Service) fetchBody(ctx context.Context, id p2p.Hash, sources []peer.ID, recent bool) (frame, error) {
 	if recent {
 		return s.recent(ctx, id, sources)
@@ -362,7 +387,10 @@ func (s *Service) fetchBody(ctx context.Context, id p2p.Hash, sources []peer.ID,
 	return s.full(ctx, id, sources)
 }
 
+// followWith is follow with replaceable requests. It processes one page of
+// headers at a time until it reaches the announced tip.
 func (s *Service) followWith(ctx context.Context, r remote, list []remote, progress *Progress, request blockRequester, fetch bodyRequest) (result error) {
+	// Continue from the cursor of an earlier attempt if it is still valid.
 	saved := s.takeBranch(r.status.Tip)
 	var last p2p.Hash
 	var height uint64
@@ -374,6 +402,7 @@ func (s *Service) followWith(ctx context.Context, r remote, list []remote, progr
 			return result
 		}
 	}
+	// Start again from the common history with a new cursor.
 	reset := func() {
 		saved.cursor.Close()
 		saved = branchProgress{cursor: s.Ledger.Branch()}
@@ -399,6 +428,7 @@ func (s *Service) followWith(ctx context.Context, r remote, list []remote, progr
 		s.mu.Lock()
 		current, ok := s.peers[r.id]
 		s.mu.Unlock()
+		// The peer has moved to another tip.
 		if !ok || current.status.Tip != r.status.Tip {
 			return ErrNoSource
 		}
@@ -424,6 +454,7 @@ func (s *Service) followWith(ctx context.Context, r remote, list []remote, progr
 			}
 			anchors[id] = rec.Header.Height
 		}
+		// Request the next page of headers.
 		raw, free, e := request(ctx, r.id, p2p.MessageGetHeaders, loc.Bytes())
 		if e != nil {
 			return e
@@ -462,6 +493,7 @@ func (s *Service) followWith(ctx context.Context, r remote, list []remote, progr
 				return p2p.ErrInvalid
 			}
 		}
+		// The page must continue the previous one.
 		if height != 0 && (headers[0].PreviousBlockHash != last || headers[0].Height != height+1) {
 			if resumed {
 				reset()
@@ -491,6 +523,8 @@ func (s *Service) followWith(ctx context.Context, r remote, list []remote, progr
 			}
 			return nil
 		}
+		// A short page that does not reach the tip means that the peer has no
+		// more.
 		if len(headers) < int(loc.Max) {
 			return ErrNoSource
 		}
@@ -522,6 +556,8 @@ func (f *frame) consume(ctx context.Context, cursor *ledger.Branch, failure erro
 	return cursor.Adopt([][]byte{owned.raw})
 }
 
+// download obtains the bodies of a page and adopts them in order. Requests
+// run in parallel, and each group ends before the next one starts.
 func (s *Service) download(ctx context.Context, cursor *ledger.Branch, r remote, list []remote, headers []block.Header, hashes []p2p.Hash, progress *Progress, fetch bodyRequest) error {
 	parallel := min(s.cfg.MaxConcurrentBlockDownloads, s.cfg.MaxSyncPeers, max(1, s.cfg.MemoryMiB/config.MinTransferMiB))
 	for offset := 0; offset < len(hashes); {
@@ -552,6 +588,8 @@ func (s *Service) download(ctx context.Context, cursor *ledger.Branch, r remote,
 				continue
 			}
 			var sources []peer.ID
+			// Prefer the peer that announced the branch, then others that
+			// should have the block.
 			for _, p := range list {
 				if p.status.Earliest <= h && p.status.Height >= h && p.id != r.id {
 					sources = append(sources, p.id)
@@ -577,6 +615,7 @@ func (s *Service) download(ctx context.Context, cursor *ledger.Branch, r remote,
 		}
 		wg.Wait()
 		var failure error
+		// Adopt the group in order. After a failure, only release the rest.
 		for i := range frames {
 			if failure != nil {
 				frames[i].consume(ctx, cursor, failure)
@@ -609,6 +648,8 @@ func (s *Service) download(ctx context.Context, cursor *ledger.Branch, r remote,
 }
 
 // Retain a bounded window of parents. Long gaps use normal header sync.
+// recoverParents walks back from an announced block until it reaches a known
+// parent, and then adopts the missing blocks from the oldest one.
 func (s *Service) recoverParents(ctx context.Context, src peer.ID, h block.Header) bool {
 	ids := s.sources(src)
 	cursor := s.Ledger.Branch()

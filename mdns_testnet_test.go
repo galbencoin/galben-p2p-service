@@ -1,5 +1,7 @@
 //go:build testnet
 
+// Discovery through multicast. Skipped without a usable interface.
+
 package service
 
 import (

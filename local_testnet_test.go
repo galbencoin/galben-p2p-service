@@ -1,5 +1,7 @@
 //go:build testnet
 
+// Listeners and connections in local-only mode.
+
 package service
 
 import (

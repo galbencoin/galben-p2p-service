@@ -82,11 +82,121 @@ An announced tip without local evidence can pause mining for up to two minutes p
 
 Valid blocks of a side branch are not evidence until the branch has more work than the active chain, because blocks at low heights cost very little. `Progress` and `MaintenanceError` still report the tip.
 
+## Flow
+
+The service runs one main loop that wakes once per second and after each relevant event:
+
+```text
+connection -> status exchange -> accepted peer -> wake
+
+wake -> synchronize
+  for each distinct announced tip:
+    known and better      -> activate it
+    unknown               -> follow: headers -> preliminary work -> bodies -> Branch.AdoptFrame
+    not better or failed  -> remember the result and schedule a retry
+  then: new state and, if due, mempool synchronization
+
+gossip -> validate
+  transaction    -> Ledger.Add -> relay decision
+  compact block  -> precheck -> missing parents -> reconstruct -> Ledger.Submit -> relay decision
+```
+
+| Interval | Work |
+| --- | --- |
+| 1 s | `Ledger.Process` when it is not already running, due retries and tip changes |
+| 5 s | Outbound dialing |
+| 30 s | Ping of each peer |
+| 60 s | Status refresh, cleanup of limits and peer book save |
+
+### Files
+
+| File | Responsibility |
+| --- | --- |
+| `service.go` | Opening, closing, peers and main loop |
+| `sync.go` | Comparison of announced tips and download of branches |
+| `blocks.go` | Sources, full downloads, compact reconstruction and block gossip |
+| `mempool.go` | Transaction admission, relay and mempool synchronization |
+| `serve.go` | Answers to the requests of other peers |
+| `outbound.go` | Limits of our own requests |
+| `mining.go` | Mining readiness |
+| `diagnostics.go`, `logging.go` | Snapshot and state changes |
+
+## Ports and adapters
+
+The service connects the network adapters with the ledger:
+
+| Port | Direction | Connected to |
+| --- | --- | --- |
+| `Ledger.SetHistoryFetcher` | Implemented | `fetch` downloads a missing body, and `clearHistory` forgets its rotation |
+| `gossip.Validate`, `allowed`, `report` | Implemented | `validate`, `allowed` and `reportSubscription` |
+| libp2p stream handlers | Implemented | `handle`, one for each entry of `p2p.Exchanges` |
+| `transport.Transport` | Outbound | Requests, memory budget and penalties |
+| `discovery.Book` | Outbound | Identity, known peers and dialing |
+| `ledger.Ledger` | Outbound | Validation, storage and pool. The service opens and closes it. |
+
+`galben-node` is the only consumer. It uses `BroadcastTransaction`, `BroadcastBlock`, `MiningReady`, `Snapshot` and the exported `Ledger` field.
+
+### Network ports
+
+| Port | Protocol | Use |
+| --- | --- | --- |
+| `GALBEN_P2P_PORT`, 28444 by default | UDP | QUIC v1 |
+| `GALBEN_P2P_PORT`, 28444 by default | TCP | Noise and Yamux |
+| 5353 | UDP multicast | mDNS, optional and testnet only |
+
+Open the first two in the firewall to accept inbound peers. The node also works with outbound connections only.
+
+## Example
+
+```go
+package service_test
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"time"
+
+	"galben.org/node/internal/config"
+	"galben.org/node/internal/p2p/service"
+	"galben.org/node/internal/protocol"
+)
+
+// run keeps a node connected until ctx ends and logs its state.
+func run(ctx context.Context, c config.Config, net protocol.NetworkConfig, genesis []byte) (err error) {
+	s, err := service.OpenWithLogger(ctx, c, net, genesis, nil, slog.Default())
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, s.Close()) }()
+	tick := time.NewTicker(10 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+			d := s.Snapshot()
+			slog.Info("node", "state", d.State, "height", d.Chain.Height, "peers", len(d.Peers))
+		}
+	}
+}
+```
+
 ## Requirements
 
 - Go 1.27.4 or later, as specified in `go.mod`.
 - The Galben module versions pinned in `go.mod`, from the module cache or a configured proxy. To work on several modules together, add their sibling checkouts to a local Go workspace.
 - The libp2p, multiaddr, Pebble and `golang.org/x/time` modules pinned in `go.mod`.
+
+## Build
+
+This is a library, so `go build` only checks that it compiles. Build it once for each profile:
+
+```sh
+go build ./...
+go build -tags=testnet ./...
+```
 
 ## Testing
 

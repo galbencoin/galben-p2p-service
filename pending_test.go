@@ -1,3 +1,5 @@
+// Effect of waiting blocks on mining and relay.
+
 package service
 
 import (

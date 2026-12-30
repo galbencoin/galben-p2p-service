@@ -32,8 +32,10 @@ import (
 	"golang.org/x/time/rate"
 )
 
+// State is the synchronization state shown to the user.
 type State string
 
+// Possible states. The README describes when each one applies.
 const (
 	Offline         State = "Offline"
 	Discovering     State = "Discovering"
@@ -44,6 +46,9 @@ const (
 	Stopping        State = "Stopping"
 )
 
+// remote is an accepted peer with its last status. The changed field records
+// when it announced something that could allow a pending request to be
+// retried.
 type remote struct {
 	id              peer.ID
 	status          p2p.Status
@@ -53,8 +58,10 @@ type remote struct {
 	changed         time.Time
 }
 
+// TipState describes what is known about a tip announced by a peer.
 type TipState string
 
+// States of an announced tip. Only the local ledger can decide the last two.
 const (
 	Announced     TipState = "Announced"
 	NotBetter     TipState = "NotBetter"
@@ -73,12 +80,14 @@ type Progress struct {
 	LocalHeight                   uint64
 }
 
+// Progress returns the synchronization target that is being processed.
 func (s *Service) Progress() Progress {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.progress.copy()
 }
 
+// copy returns a value that does not share the list of sources.
 func (p Progress) copy() Progress {
 	p.Sources = append([]peer.ID(nil), p.Sources...)
 	return p
@@ -95,6 +104,15 @@ func (s *Service) TipProgress() map[p2p.Hash]Progress {
 	return out
 }
 
+// Service joins the ledger with the network. The mutex protects the table of
+// peers, the announced tips and the errors. It is never held while waiting
+// for the network or the storage.
+//
+// The channels that hold struct{} are semaphores: downloads limits full
+// blocks, requests limits transactions, pageDownloads limits the pages
+// requested from peers, and control, pages, bulk and small limit the requests
+// served to them. The wake channel starts a synchronization round. Every
+// goroutine is registered in wg, so Close can wait for all of them.
 type Service struct {
 	outbound                                         outboundLimits
 	pageDownloads                                    chan struct{}
@@ -138,10 +156,12 @@ type Service struct {
 	claims                                           claimBudget
 }
 
+// Open starts the service without a logger.
 func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, raw []byte, clock func() uint64) (result *Service, err error) {
 	return OpenWithLogger(parent, c, net, raw, clock, nil)
 }
 
+// OpenWithLogger starts the service with a diagnostic logger.
 func OpenWithLogger(parent context.Context, c config.Config, net protocol.NetworkConfig, raw []byte, clock func() uint64, logger *slog.Logger) (result *Service, err error) {
 	return OpenWithBootstrap(parent, c, net, raw, clock, logger, nil)
 }
@@ -151,6 +171,7 @@ func NormalizeBootstrap(c config.P2P, addresses []string) ([]string, error) {
 	return discovery.NormalizeBootstrap(addresses, c.LocalOnly, c.MaxKnownPeers)
 }
 
+// OpenWithBootstrap starts the service with explicit testnet seeds.
 func OpenWithBootstrap(parent context.Context, c config.Config, net protocol.NetworkConfig, raw []byte, clock func() uint64, logger *slog.Logger, addresses []string) (result *Service, err error) {
 	return OpenWithDiscovery(parent, c, net, raw, clock, logger, addresses, false)
 }
@@ -160,6 +181,9 @@ func ValidateMDNS(c config.P2P, enabled bool) error {
 	return discovery.ValidateMDNS(c.LocalOnly, c.ListenAddress, enabled)
 }
 
+// OpenWithDiscovery starts the complete service. It checks all the settings
+// before creating files or opening sockets, and it releases everything if any
+// step fails.
 func OpenWithDiscovery(parent context.Context, c config.Config, net protocol.NetworkConfig, raw []byte, clock func() uint64, logger *slog.Logger, addresses []string, mdns bool) (result *Service, err error) {
 	if parent == nil {
 		return nil, errors.New("nil service context")
@@ -234,6 +258,7 @@ func OpenWithDiscovery(parent context.Context, c config.Config, net protocol.Net
 		s.logger = logger.With("component", "p2p")
 		s.syncLogger = logger.With("component", "sync")
 	}
+	// From here on, Close releases whatever has been opened.
 	ok := false
 	defer func() {
 		if !ok {
@@ -254,11 +279,15 @@ func OpenWithDiscovery(parent context.Context, c config.Config, net protocol.Net
 	if e != nil {
 		return nil, e
 	}
+	// The ledger requests the bodies that it does not have through this
+	// service.
 	s.Ledger.SetHistoryFetcher(s.fetch, s.clearHistory)
 	s.book, e = discovery.OpenWithBootstrap(ctx, s.host.Host, dir, net, c.P2P.MaxKnownPeers, c.P2P.LocalOnly, logger, seeds)
 	if e != nil {
 		return nil, e
 	}
+	// Validation of gossip messages counts as service work, so Close waits
+	// for it.
 	s.topics, e = gossip.OpenWithLogger(ctx, s.host.Host, net.ChainID, s.allowed, func(c context.Context, id peer.ID, k byte, b []byte) bool {
 		s.mu.Lock()
 		if s.closed {
@@ -273,6 +302,7 @@ func OpenWithDiscovery(parent context.Context, c config.Config, net protocol.Net
 	if e != nil {
 		return nil, e
 	}
+	// Register one stream handler for each request type.
 	for _, x := range p2p.Exchanges {
 		s.host.SetStreamHandler(lp.ID(x.Protocol), func(st network.Stream) {
 			if !s.run(func() { s.handle(st, x) }) {
@@ -281,6 +311,8 @@ func OpenWithDiscovery(parent context.Context, c config.Config, net protocol.Net
 		})
 	}
 	s.host.Network().Notify(&network.NotifyBundle{
+		// The side that dials starts the status exchange. Both sides
+		// disconnect a peer that does not complete it in time.
 		ConnectedF: func(_ network.Network, c network.Conn) {
 			if s.cfg.LocalOnly && s.logger != nil {
 				s.logger.Info("Transport connected", "peer_id", c.RemotePeer().String(), "transport", c.ConnState().Transport)
@@ -306,6 +338,7 @@ func OpenWithDiscovery(parent context.Context, c config.Config, net protocol.Net
 			}
 		},
 	})
+	// Listen with QUIC and TCP on each configured address.
 	ips, e := c.P2P.ListenIPs()
 	if e != nil {
 		return nil, e
@@ -322,6 +355,8 @@ func OpenWithDiscovery(parent context.Context, c config.Config, net protocol.Net
 				return nil, e
 			}
 			if e = s.host.Network().Listen(a); e != nil {
+				// An explicit address and IPv4 are mandatory. IPv6 is
+				// optional by default.
 				if c.P2P.ListenAddress != "" || ip.Is4() {
 					return nil, e
 				}
@@ -355,6 +390,9 @@ func OpenWithDiscovery(parent context.Context, c config.Config, net protocol.Net
 	ok = true
 	return s, nil
 }
+
+// run starts a goroutine that belongs to the service. It returns false if the
+// service is closing.
 func (s *Service) run(f func()) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -370,6 +408,9 @@ func (s *Service) runLocked(f func()) bool {
 	go func() { defer s.wg.Done(); f() }()
 	return true
 }
+
+// Close stops the service in order: new work, network, pending work, peer
+// book, ledger and directory lock.
 func (s *Service) Close() error {
 	s.once.Do(func() {
 		s.mu.Lock()
@@ -385,6 +426,8 @@ func (s *Service) Close() error {
 			s.Ledger.BeginClose()
 		}
 		s.mu.Unlock()
+		// Release the branch cursors before the ledger waits for its
+		// operations.
 		closeBranches(cursors)
 		s.cancel()
 		if s.mdns != nil {
@@ -410,7 +453,11 @@ func (s *Service) Close() error {
 	})
 	return s.closeErr
 }
+
+// State returns the current synchronization state.
 func (s *Service) State() State { s.mu.Lock(); defer s.mu.Unlock(); return s.phase }
+
+// set changes the state, or selects Offline if there are no peers.
 func (s *Service) set(st State) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -425,6 +472,8 @@ func (s *Service) set(st State) {
 		}
 	}
 }
+
+// allowed reports whether a peer has completed the status exchange.
 func (s *Service) allowed(id peer.ID) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -462,12 +511,17 @@ func (s *Service) forgetClosed() {
 		}
 	}
 }
+
+// signal requests a synchronization round without blocking. Several requests
+// become one.
 func (s *Service) signal() {
 	select {
 	case s.wake <- struct{}{}:
 	default:
 	}
 }
+
+// register accepts a peer with a compatible status, or updates it.
 func (s *Service) register(id peer.ID, st p2p.Status) bool {
 	if st.Chain != s.net.ChainID || st.Genesis != s.net.GenesisBlockHash {
 		return false
@@ -479,6 +533,7 @@ func (s *Service) register(id peer.ID, st p2p.Status) bool {
 	}
 	r, exists := s.peers[id]
 	r.id = id
+	// The peer may be able to supply data that was missing before.
 	available := !exists || r.status.Earliest > st.Earliest || r.status.Height < st.Height
 	if available || r.status.Tip != st.Tip {
 		r.changed = time.Now()
@@ -514,6 +569,8 @@ func (s *Service) register(id peer.ID, st p2p.Status) bool {
 	return true
 }
 
+// prioritizeOutbound puts the address of an active outbound connection first,
+// because it is known to work.
 func prioritizeOutbound(info *peer.AddrInfo, conns []network.Conn) {
 	for _, conn := range conns {
 		if conn.Stat().Direction != network.DirOutbound || conn.IsClosed() {
@@ -532,6 +589,7 @@ func prioritizeOutbound(info *peer.AddrInfo, conns []network.Conn) {
 	}
 }
 
+// status sends the local status to a peer and registers its answer.
 func (s *Service) status(id peer.ID) {
 	b, done, e := s.host.Request(s.ctx, id, p2p.MessageStatus, s.Ledger.NetworkStatus().Bytes())
 	if e != nil {
@@ -548,6 +606,8 @@ func (s *Service) status(id peer.ID) {
 		s.host.Network().ClosePeer(id)
 	}
 }
+
+// ranked returns the accepted peers, best announced chain first.
 func (s *Service) ranked() []remote {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -578,6 +638,9 @@ func (s *Service) rankedLocked(history bool) []remote {
 	})
 	return list
 }
+
+// ping measures the latency of a peer and disconnects it after three
+// failures.
 func (s *Service) ping(id peer.ID) {
 	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
 	defer cancel()
@@ -600,6 +663,9 @@ func (s *Service) ping(id peer.ID) {
 		s.host.Network().ClosePeer(id)
 	}
 }
+
+// processPending runs the periodic work of the ledger. Only one call is
+// active at a time.
 func (s *Service) processPending(periodic bool) {
 	if !s.processing.CompareAndSwap(false, true) {
 		return
@@ -630,6 +696,8 @@ func (s *Service) processPending(periodic bool) {
 	})
 }
 
+// loop is the main task of the service. It runs periodic work once per second
+// and synchronization rounds on request.
 func (s *Service) loop() {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -642,6 +710,7 @@ func (s *Service) loop() {
 	}
 	dial()
 	s.syncEvents(tick.C, s.synchronize, func(i int) {
+		// Every 5 seconds: look for outbound peers.
 		if (i+1)%5 == 0 {
 			dial()
 		}
@@ -653,10 +722,12 @@ func (s *Service) loop() {
 		}
 		s.countClaims(current, time.Now())
 		pending := s.Ledger.HasPendingActivation()
+		// Something changed that could complete or restart a synchronization.
 		if previous != current || activation != pending || s.retryDue(time.Now()) {
 			s.signal()
 		}
 		activation = pending
+		// Announce the status every minute and after each tip change.
 		announce := (i+1)%60 == 0 || previous != current
 		for _, id := range s.host.Network().Peers() {
 			if (i+1)%30 == 0 {
@@ -668,6 +739,7 @@ func (s *Service) loop() {
 		if (i+1)%s.cfg.MempoolSyncIntervalSeconds == 0 && s.cfg.MempoolSync {
 			s.signal()
 		}
+		// Every minute: remove expired data and save the peer book.
 		if (i+1)%60 == 0 {
 			s.mu.Lock()
 			for id, turn := range s.history {
@@ -696,6 +768,7 @@ func (s *Service) loop() {
 	})
 }
 
+// reportSubscription records the state of the gossip subscriptions.
 func (s *Service) reportSubscription(k byte, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -710,6 +783,7 @@ func (s *Service) reportSubscription(k byte, err error) {
 	}
 }
 
+// MaintenanceError joins the current errors of the service and the ledger.
 func (s *Service) MaintenanceError() error {
 	s.mu.Lock()
 	syncErr, relay := s.progress.Err, s.relayErr

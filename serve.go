@@ -13,6 +13,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 )
 
+// code maps a local error to a protocol error code.
 func code(err error) byte {
 	switch {
 	case errors.Is(err, p2p.ErrBusy):
@@ -27,9 +28,12 @@ func code(err error) byte {
 	}
 	return p2p.ErrorInvalidRequest
 }
+
+// handle serves one request of a peer and applies its limits and penalties.
 func (s *Service) handle(st network.Stream, x p2p.Exchange) {
 	defer st.Close()
 	id := st.Conn().RemotePeer()
+	// Before the status exchange, a peer can only send its status.
 	if x.Request != p2p.MessageStatus && !s.allowed(id) {
 		st.Reset()
 		return
@@ -38,12 +42,15 @@ func (s *Service) handle(st network.Stream, x p2p.Exchange) {
 	defer cancel()
 	stream := s.host.Wrap(ctx, st)
 	var end func()
+	// Release the request slot of the peer only once.
 	finish := func() {
 		if end != nil {
 			end()
 			end = nil
 		}
 	}
+	// Send an error, close the stream and penalize the peer if it is
+	// responsible.
 	fail := func(c byte) {
 		p2p.Write(stream, p2p.MessageError, []byte{c})
 		finish()
@@ -66,6 +73,8 @@ func (s *Service) handle(st network.Stream, x p2p.Exchange) {
 		return
 	}
 	defer finish()
+	// Each group of requests has its own slots, so large blocks do not delay
+	// small messages.
 	slots := s.control
 	switch x.Request {
 	case p2p.MessageGetBlockTxs:
@@ -95,6 +104,7 @@ func (s *Service) handle(st network.Stream, x p2p.Exchange) {
 	}
 	defer release()
 	if x.Request == p2p.MessageStatus {
+		// Check the network before answering with the local status.
 		status, e := p2p.ParseStatus(b)
 		if e != nil {
 			fail(p2p.ErrorInvalidRequest)
@@ -119,11 +129,15 @@ func (s *Service) handle(st network.Stream, x p2p.Exchange) {
 	}
 	// The client can reuse its slot as soon as it reads EOF.
 	finish()
+	// The peer has received our status, so accept it now.
 	if stream.CloseWrite() == nil && x.Request == p2p.MessageStatus {
 		status, _ := p2p.ParseStatus(b)
 		s.register(id, status)
 	}
 }
+
+// serve builds the response to a request. It returns the payload, an error
+// code and a function that releases the memory reserved for it.
 func (s *Service) serve(k byte, b []byte) ([]byte, byte, func()) {
 	l := s.Ledger
 	var cost int
@@ -136,6 +150,8 @@ func (s *Service) serve(k byte, b []byte) ([]byte, byte, func()) {
 		cost = p2p.MaxMempoolPayloadSize
 	case p2p.MessageGetTx:
 		cost = 16384
+	// Requests that refer to a block. The size of the frame determines the
+	// cost.
 	default:
 		id := p2p.Hash(b[:64])
 		cost = l.FrameSize(id)
@@ -176,6 +192,7 @@ func (s *Service) serve(k byte, b []byte) ([]byte, byte, func()) {
 		}
 		return nil, p2p.ErrorNotFound, free
 	}
+	// Offset 64 is the end of the block hash.
 	id := p2p.Hash(b[:64])
 	raw, e := l.Frame(id)
 	if e != nil {

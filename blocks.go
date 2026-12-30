@@ -23,9 +23,11 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
+// Errors about the availability of a block.
 var ErrNoSource = errors.New("no connected block source")
 var ErrBodyUnavailable = errors.New("requested body unavailable at peer")
 
+// frame is a downloaded block and the memory permit that covers it.
 type frame struct {
 	raw     []byte
 	decoded *disk.Frame
@@ -49,6 +51,7 @@ func (s *Service) blame(chain, source peer.ID, err error) {
 	}
 }
 
+// sources returns the peers to ask for a block, starting with first.
 func (s *Service) sources(first peer.ID) []peer.ID {
 	var ids []peer.ID
 	if first != "" {
@@ -62,11 +65,13 @@ func (s *Service) sources(first peer.ID) []peer.ID {
 	return s.outbound.blockSources(ids, 0)
 }
 
+// historyTurn remembers which source was asked last for a missing body.
 type historyTurn struct {
 	last peer.ID
 	at   time.Time
 }
 
+// clearHistory forgets the rotation of a body that has already been obtained.
 func (s *Service) clearHistory(id p2p.Hash) {
 	s.mu.Lock()
 	delete(s.history, id)
@@ -117,6 +122,8 @@ func (s *Service) historyRound(id p2p.Hash, height uint64, known bool) []peer.ID
 	}
 	ids := historySources(list, height, known, turn)
 	ids = ids[:min(len(ids), s.cfg.MaxRequestRetries+1)]
+	// Limit the table. Remove the expired entries first, and then the oldest
+	// one.
 	const maxHistoryTurns = 4096
 	if _, exists := s.history[id]; !exists && len(s.history) >= maxHistoryTurns {
 		var oldest p2p.Hash
@@ -136,6 +143,7 @@ func (s *Service) historyRound(id p2p.Hash, height uint64, known bool) []peer.ID
 	return ids
 }
 
+// blockRequester sends one request to a peer. Tests replace it.
 type blockRequester func(context.Context, peer.ID, byte, []byte) ([]byte, func(), error)
 
 // The ledger holds the permit until validation or reinsertion finishes.
@@ -143,6 +151,7 @@ func (s *Service) fetch(id p2p.Hash, height uint64, known bool) ([]byte, func(),
 	return s.fetchHistory(id, height, known, s.blockRequest)
 }
 
+// fetchHistory tries each source of the round once.
 func (s *Service) fetchHistory(id p2p.Hash, height uint64, known bool, request blockRequester) ([]byte, func(), error) {
 	// Preserve round rotation before applying the temporary source preference.
 	ids := s.outbound.blockSources(s.historyRound(id, height, known), 0)
@@ -153,6 +162,7 @@ func (s *Service) fetchHistory(id p2p.Hash, height uint64, known bool, request b
 			s.clearHistory(id)
 			return f.raw, f.release, nil
 		}
+		// The lack of local memory is not the fault of the source.
 		if errors.Is(err, p2p.ErrBusy) {
 			return nil, nil, &fetchError{err, ids[:i+1]}
 		}
@@ -175,21 +185,26 @@ func (s *Service) fetchHistory(id p2p.Hash, height uint64, known bool, request b
 	return nil, nil, &fetchError{failure, ids}
 }
 
+// fetchError adds the peers that were asked to an error.
 type fetchError struct {
 	error
 	sources []peer.ID
 }
 
+// Unwrap gives access to the original error.
 func (e *fetchError) Unwrap() error { return e.error }
 
+// sourceKey is the context key of a sourceLog.
 type sourceKey struct{}
 
+// sourceLog collects the peers used by a synchronization.
 type sourceLog struct {
 	mu   sync.Mutex
 	seen map[peer.ID]bool
 	ids  []peer.ID
 }
 
+// add registers a peer once.
 func (l *sourceLog) add(id peer.ID) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -199,6 +214,7 @@ func (l *sourceLog) add(id peer.ID) {
 	}
 }
 
+// blockRequest sends a request after waiting for the limits of its type.
 func (s *Service) blockRequest(ctx context.Context, id peer.ID, k byte, b []byte) ([]byte, func(), error) {
 	switch k {
 	case p2p.MessageGetHeaders:
@@ -222,6 +238,7 @@ func (s *Service) blockRequest(ctx context.Context, id peer.ID, k byte, b []byte
 	return s.host.Request(ctx, id, k, b)
 }
 
+// full downloads a complete block, with a limited number of retries.
 func (s *Service) full(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame, error) {
 	if ctx.Err() != nil {
 		return frame{}, ctx.Err()
@@ -247,10 +264,13 @@ func (s *Service) full(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame, 
 	return frame{}, last
 }
 
+// downloadBlock downloads a block from a single peer.
 func (s *Service) downloadBlock(ctx context.Context, id p2p.Hash, src peer.ID, request blockRequester) (frame, error) {
 	return s.downloadFrom(ctx, id, []peer.ID{src}, request)
 }
 
+// downloadFrom downloads a block from the first available source and decodes
+// it. The returned frame holds the memory permit.
 func (s *Service) downloadFrom(ctx context.Context, id p2p.Hash, ids []peer.ID, request blockRequester) (frame, error) {
 	src, release, err := s.outbound.reserve(ctx, ids, p2p.MessageGetBlock, s.downloads)
 	if err != nil {
@@ -278,6 +298,7 @@ func (s *Service) downloadFrom(ctx context.Context, id p2p.Hash, ids []peer.ID, 
 	}
 	rules := block.RulesFor(s.net)
 	var header block.Header
+	// Check the header before reserving memory for the decoded block.
 	if len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize || header.UnmarshalBinary(raw[block.HashSize:block.HashSize+block.HeaderSize]) != nil || !header.ValidCount(rules) {
 		free()
 		s.host.Fault(src, 50)
@@ -305,16 +326,21 @@ func (s *Service) downloadFrom(ctx context.Context, id p2p.Hash, ids []peer.ID, 
 	return frame{}, p2p.ErrInvalid
 }
 
+// precheck checks the proof of work and the signature of an announced header.
 func (s *Service) precheck(b *block.Block) bool {
 	h := &b.Header
 	return (h.Height != 1 || h.PreviousBlockHash == s.net.GenesisBlockHash) && b.CheckPreliminaryPoW(s.net.Consensus) == nil && identity.Verify(h.PublicKey, append(s.net.ChainID[:], b.Hash[:]...), identity.BlockContext, b.Signature) == nil
 }
+
+// fill requests the missing transactions of a compact block.
 func (s *Service) fill(ctx context.Context, c *compact.Candidate, list []compact.Entry, ids []peer.ID) bool {
 	return fillPages(ctx, c, list, ids, s.blockRequest, s.host.Fault)
 }
 
 // Four MiB per page in five seconds with 20% headroom. Share the
 // limit across concurrent reconstructions and start the RPC after admission.
+// pageConcurrency returns how many transaction pages can be requested at the
+// same time with the configured download rate.
 func pageConcurrency(mib int) int {
 	if mib == 0 {
 		return 8
@@ -322,6 +348,8 @@ func pageConcurrency(mib int) int {
 	return min(8, mib)
 }
 
+// fillPages requests the missing transactions in pages, with up to three
+// attempts per page. It returns true if no part is missing at the end.
 func fillPages(ctx context.Context, c *compact.Candidate, list []compact.Entry, ids []peer.ID, request func(context.Context, peer.ID, byte, []byte) ([]byte, func(), error), fault func(peer.ID, int)) bool {
 	if len(ids) == 0 {
 		return false
@@ -390,6 +418,8 @@ func fillPages(ctx context.Context, c *compact.Candidate, list []compact.Entry, 
 	}
 	return true
 }
+
+// reconstruct completes a compact block with the mempool and the peers.
 func (s *Service) reconstruct(ctx context.Context, c *compact.Candidate, ids []peer.ID) (frame, error) {
 	select {
 	case s.reconstructions <- struct{}{}:
@@ -406,6 +436,7 @@ func (s *Service) reconstruct(ctx context.Context, c *compact.Candidate, ids []p
 		for i, e := range c.Missing {
 			keys[i] = e.ID
 		}
+		// First, look for the transactions in the local pool.
 		matches := s.Ledger.MatchBatch(keys)
 		for i, e := range c.Missing {
 			c.Parts[e.Index] = matches[i]
@@ -413,8 +444,11 @@ func (s *Service) reconstruct(ctx context.Context, c *compact.Candidate, ids []p
 				missing = append(missing, e)
 			}
 		}
+		// If more than half are missing, a full download is better.
 		if len(missing)*2 <= len(c.Parts) && s.fill(ctx, c, missing, ids) {
 			raw, e := c.AssembleWithRules(s.net.ChainID, block.RulesFor(s.net))
+			// A short ID may match the wrong transaction. Discard the local
+			// matches and request them all.
 			if e != nil && len(missing) < len(c.Missing) {
 				for _, entry := range c.Missing {
 					c.Parts[entry.Index] = nil
@@ -432,6 +466,8 @@ func (s *Service) reconstruct(ctx context.Context, c *compact.Candidate, ids []p
 	}
 	return frame{}, p2p.ErrBusy
 }
+
+// recent obtains a block near the tip, trying its compact form first.
 func (s *Service) recent(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame, error) {
 	if len(ids) > 0 && id != s.net.GenesisBlockHash {
 		b, free, e := s.blockRequest(ctx, ids[0], p2p.MessageGetCompactBlock, id[:])
@@ -452,6 +488,9 @@ func (s *Service) recent(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame
 	}
 	return s.full(ctx, id, ids)
 }
+
+// validate decides whether to forward a gossip message. It also processes the
+// content: it admits transactions and submits blocks to the ledger.
 func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) bool {
 	release := s.host.Memory.Acquire(len(b))
 	if release == nil {
@@ -468,6 +507,7 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.Ledger.ReconstructionTimeout())
 	defer cancel()
+	// Take the arrival position before the slow checks.
 	a := s.Ledger.Arrival()
 	c, e := compact.DecodeWithRules(b, block.RulesFor(s.net))
 	if e != nil || !s.precheck(&c.Block) {
@@ -476,6 +516,7 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 		return false
 	}
 	id, h := c.Block.Hash, c.Block.Header
+	// Skip a block that was already processed.
 	s.mu.Lock()
 	if time.Since(s.seen[id]) < 30*time.Minute {
 		s.mu.Unlock()
@@ -487,6 +528,7 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 		return false
 	}
 	parent, e := s.Ledger.Record(h.PreviousBlockHash)
+	// The parent is unknown, so try to download the missing ancestors.
 	if e != nil {
 		if !s.recoverParents(ctx, src, h) {
 			s.signal()
@@ -501,6 +543,7 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 	if e != nil {
 		return false
 	}
+	// Keep the arrival order while the body is completed.
 	if timing != protocol.PendingValidation {
 		if s.Ledger.ReserveArrival(h, id, a) {
 			defer s.Ledger.Cancel(h, id)
@@ -509,6 +552,7 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 	sources := s.sources(src)
 	f, e := s.reconstruct(ctx, c, sources)
 	downloaded := false
+	// The compact form was not enough, so download the complete block.
 	if e != nil && ctx.Err() == nil {
 		c.Parts = nil
 		f, e = s.full(ctx, id, sources)
@@ -530,6 +574,7 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 		s.signal()
 		return false
 	}
+	// The ledger performs the complete validation.
 	r := s.Ledger.Submit(f.raw)
 	if r.Status != validation.Valid && r.Status != validation.PendingActivation {
 		// A deferred block is announced after its promotion. An invalid one
@@ -569,6 +614,7 @@ func (s *Service) remember(id p2p.Hash) {
 	}
 }
 
+// announceCanonical announces a block again with its correct encoding.
 func (s *Service) announceCanonical(id p2p.Hash) {
 	if err := s.BroadcastBlock(id); err != nil && s.ctx.Err() == nil && s.logger != nil {
 		s.logger.Warn("Canonical block announcement failed")
