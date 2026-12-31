@@ -46,6 +46,7 @@ func (s *Service) blame(chain, source peer.ID, err error) {
 	if !invalid.Committed {
 		chain = source
 	}
+	s.log().Warn("[p2p-service] Invalid block received", "peer_id", chain.String(), "block_id", hashValue(invalid.ID), "cause", cause(invalid.Err))
 	if chain != "" {
 		s.host.Fault(chain, 50)
 	}
@@ -160,6 +161,7 @@ func (s *Service) fetchHistory(id p2p.Hash, height uint64, known bool, request b
 		f, err := s.downloadFrom(s.ctx, id, ids[i:], request)
 		if err == nil {
 			s.clearHistory(id)
+			s.syncLog().Debug("[p2p-service] Missing block body downloaded", "height", height, "block_id", hashValue(id), "peer_id", f.source.String(), "attempts", i+1)
 			return f.raw, f.release, nil
 		}
 		// The lack of local memory is not the fault of the source.
@@ -182,6 +184,7 @@ func (s *Service) fetchHistory(id p2p.Hash, height uint64, known bool, request b
 			failure = s.ctx.Err()
 		}
 	}
+	s.syncLog().Debug("[p2p-service] Missing block body unavailable", "height", height, "block_id", hashValue(id), "attempts", len(ids), "cause", cause(failure))
 	return nil, nil, &fetchError{failure, ids}
 }
 
@@ -281,6 +284,7 @@ func (s *Service) downloadFrom(ctx context.Context, id p2p.Hash, ids []peer.ID, 
 	raw, free, err := request(ctx, src, p2p.MessageGetBlock, id[:])
 	if errors.Is(err, transport.ErrBlockProgress) && ctx.Err() == nil {
 		s.outbound.slowBlock(src)
+		s.log().Debug("[p2p-service] Slow block source; other sources preferred", "peer_id", src.String(), "block_id", hashValue(id))
 	}
 	if ctx.Err() != nil {
 		err = ctx.Err()
@@ -453,12 +457,16 @@ func (s *Service) reconstruct(ctx context.Context, c *compact.Candidate, ids []p
 				}
 			}
 			if e == nil {
+				local, total := len(c.Missing)-len(missing), len(c.Missing)
+				s.log().Debug("[p2p-service] Compact block reconstructed", "height", c.Block.Header.Height, "block_id", hashValue(c.Block.Hash), "transactions", len(c.Parts),
+					"from_mempool", local, "from_peers", len(missing), "mempool_percent", percent(uint64(local), uint64(total)), "bytes", len(raw))
 				return frame{raw: raw, release: release}, nil
 			}
 		}
 		c.Parts = nil
 		release()
 	}
+	s.log().Debug("[p2p-service] Compact block not reconstructed; complete download needed", "height", c.Block.Header.Height, "block_id", hashValue(c.Block.Hash))
 	return frame{}, p2p.ErrBusy
 }
 
@@ -495,6 +503,7 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 	if k == p2p.MessageTx {
 		// The gossip validator accepts only a relay decision.
 		ok, err := s.admit(b, nil)
+		s.log().Debug("[p2p-service] Transaction received", "peer_id", src.String(), "bytes", len(b), "relayed", err == nil && ok, "cause", cause(err))
 		if errors.Is(err, p2p.ErrInvalid) {
 			s.host.Fault(src, 30)
 		}
@@ -507,36 +516,43 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 	c, e := compact.DecodeWithRules(b, block.RulesFor(s.net))
 	if e != nil || !s.precheck(&c.Block) {
 		// Every relay repeats these checks, which do not depend on local state.
+		s.log().Debug("[p2p-service] Malformed block announcement", "peer_id", src.String(), "bytes", len(b))
 		s.host.Fault(src, 30)
 		return false
 	}
 	id, h := c.Block.Hash, c.Block.Header
+	s.log().Debug("[p2p-service] Block announcement received", "peer_id", src.String(), "height", h.Height, "block_id", hashValue(id), "transactions", h.TransactionCount)
+	// ignore records why the announcement is not relayed.
+	ignore := func(reason string) bool {
+		s.log().Debug("[p2p-service] Block announcement not relayed", "height", h.Height, "block_id", hashValue(id), "reason", reason)
+		return false
+	}
 	// Skip a block that was already processed.
 	s.mu.Lock()
 	if time.Since(s.seen[id]) < 30*time.Minute {
 		s.mu.Unlock()
-		return false
+		return ignore("already_processed")
 	}
 	s.mu.Unlock()
 	if rec, e := s.Ledger.Record(id); e == nil && rec.Body.Length != 0 {
 		s.signal()
-		return false
+		return ignore("already_stored")
 	}
 	parent, e := s.Ledger.Record(h.PreviousBlockHash)
 	// The parent is unknown, so try to download the missing ancestors.
 	if e != nil {
 		if !s.recoverParents(ctx, src, h) {
 			s.signal()
-			return false
+			return ignore("missing_parents")
 		}
 		parent, e = s.Ledger.Record(h.PreviousBlockHash)
 	}
 	if e != nil || parent.Header.Height != h.Height-1 {
-		return false
+		return ignore("unexpected_parent")
 	}
 	timing, e := protocol.BlockInterval(block.RulesFor(s.net).MinimumBlockInterval).CheckBlock(h.Timestamp, h.ActivationTimestamp, parent.Header.ActivationTimestamp, s.Ledger.Now())
 	if e != nil {
-		return false
+		return ignore("invalid_time")
 	}
 	// Keep the arrival order while the body is completed.
 	if timing != protocol.PendingValidation {
@@ -555,7 +571,7 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 	}
 	if e != nil {
 		s.signal()
-		return false
+		return ignore(cause(e))
 	}
 	announce := false
 	defer func() {
@@ -567,7 +583,7 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 	defer f.release()
 	if ctx.Err() != nil {
 		s.signal()
-		return false
+		return ignore("timeout")
 	}
 	// The ledger performs the complete validation.
 	r := s.Ledger.Submit(f.raw)
@@ -579,7 +595,7 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 			s.remember(id)
 		}
 		s.blame(src, f.source, r.Err)
-		return false
+		return ignore(r.Status.String())
 	}
 	s.remember(id)
 	// The producer signs neither the mode nor the mode data. Reconstruction
@@ -589,9 +605,10 @@ func (s *Service) validate(ctx context.Context, src peer.ID, k byte, b []byte) b
 	if downloaded {
 		if canonical, e := compact.Encode(f.raw); e != nil || !bytes.Equal(canonical, b) {
 			announce = true
-			return false
+			return ignore("different_encoding")
 		}
 	}
+	s.log().Debug("[p2p-service] Block announcement relayed", "height", h.Height, "block_id", hashValue(id), "status", r.Status.String())
 	return true
 }
 
@@ -612,7 +629,7 @@ func (s *Service) remember(id p2p.Hash) {
 // announceCanonical announces a block again with its correct encoding.
 func (s *Service) announceCanonical(id p2p.Hash) {
 	if err := s.BroadcastBlock(id); err != nil && s.ctx.Err() == nil && s.logger != nil {
-		s.logger.Warn("Canonical block announcement failed")
+		s.logger.Warn("[p2p-service] Canonical block announcement failed", "block_id", hashValue(id), "cause", cause(err))
 	}
 }
 
@@ -635,5 +652,9 @@ func (s *Service) BroadcastBlock(id p2p.Hash) error {
 	if e != nil {
 		return e
 	}
-	return gossip.Publish(s.ctx, s.topics.Block, b)
+	e = gossip.Publish(s.ctx, s.topics.Block, b)
+	if e == nil {
+		s.log().Debug("[p2p-service] Block announced", "block_id", hashValue(id), "bytes", len(b), "block_bytes", len(raw))
+	}
+	return e
 }

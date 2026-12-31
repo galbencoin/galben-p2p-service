@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"time"
 
 	"galben.org/node/internal/p2p"
 	"galben.org/node/internal/p2p/compact"
@@ -32,9 +33,10 @@ func code(err error) byte {
 // handle serves one request of a peer and applies its limits and penalties.
 func (s *Service) handle(st network.Stream, x p2p.Exchange) {
 	defer st.Close()
-	id := st.Conn().RemotePeer()
+	id, start := st.Conn().RemotePeer(), time.Now()
 	// Before the status exchange, a peer can only send its status.
 	if x.Request != p2p.MessageStatus && !s.allowed(id) {
+		s.log().Debug("[p2p-service] Request before the status exchange", "peer_id", id.String(), "exchange", x.Protocol)
 		st.Reset()
 		return
 	}
@@ -52,6 +54,7 @@ func (s *Service) handle(st network.Stream, x p2p.Exchange) {
 	// Send an error, close the stream and penalize the peer if it is
 	// responsible.
 	fail := func(c byte) {
+		s.log().Debug("[p2p-service] Request refused", "peer_id", id.String(), "exchange", x.Protocol, "code", codeName(c))
 		p2p.Write(stream, p2p.MessageError, []byte{c})
 		finish()
 		stream.CloseWrite()
@@ -124,9 +127,11 @@ func (s *Service) handle(st network.Stream, x p2p.Exchange) {
 		return
 	}
 	if e = p2p.Write(stream, x.Response, out); e != nil {
+		s.log().Debug("[p2p-service] Response not delivered", "peer_id", id.String(), "exchange", x.Protocol, "bytes", len(out), "cause", cause(e))
 		stream.Reset()
 		return
 	}
+	s.log().Debug("[p2p-service] Request served", "peer_id", id.String(), "exchange", x.Protocol, "bytes", len(out), "duration", time.Since(start))
 	// The client can reuse its slot as soon as it reads EOF.
 	finish()
 	// The peer has received our status, so accept it now.

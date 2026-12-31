@@ -113,7 +113,7 @@ gossip -> validate
 | `serve.go` | Answers to the requests of other peers |
 | `outbound.go` | Limits of our own requests |
 | `mining.go` | Mining readiness |
-| `diagnostics.go`, `logging.go` | Snapshot and state changes |
+| `diagnostics.go`, `logging.go` | Snapshot, state changes, synchronization progress and the summary of each minute |
 
 ## Ports and adapters
 
@@ -127,6 +127,7 @@ The service connects the network adapters with the ledger:
 | `transport.Transport` | Outbound | Requests, memory budget and penalties |
 | `discovery.Book` | Outbound | Identity, known peers and dialing |
 | `ledger.Ledger` | Outbound | Validation, storage and pool. The service opens and closes it. |
+| `*slog.Logger` | Outbound, optional | `[p2p-service]` messages, and those of every module that the service opens |
 
 `galben-node` is the only consumer. It uses `BroadcastTransaction`, `BroadcastBlock`, `MiningReady`, `Snapshot` and the exported `Ledger` field.
 

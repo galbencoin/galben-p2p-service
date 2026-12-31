@@ -302,6 +302,7 @@ func (s *Service) synchronize() {
 	phase := s.phase
 	s.logPhase(previousPhase, phase)
 	s.mu.Unlock()
+	s.syncLog().Debug("[p2p-service] Synchronization round completed", "state", string(phase), "height", current.Height(), "accepted_peers", len(list), "announced_tips", len(next), "duration", time.Since(start).Round(time.Microsecond))
 	if phase == PartialCoverage {
 		list = matched
 	}
@@ -321,6 +322,7 @@ func (s *Service) checkTip(t *tipRecord, r remote, list []remote) {
 	if errors.Is(err, disk.ErrMissing) && !c.Known {
 		log := &sourceLog{seen: make(map[peer.ID]bool)}
 		ctx := context.WithValue(s.ctx, sourceKey{}, log)
+		s.syncLog().Debug("[p2p-service] Following an unknown tip", "tip", hashValue(id), "target_height", r.status.Height, "local_height", t.LocalHeight)
 		// Try each peer that announces this tip.
 		for _, src := range list {
 			if src.status.Tip != id {
@@ -354,7 +356,7 @@ func (s *Service) checkTip(t *tipRecord, r remote, list []remote) {
 		}
 		t.failed(time.Now(), err)
 		if s.syncLogger != nil {
-			s.syncLogger.Debug("Synchronization retry scheduled", "target_height", t.TargetHeight, "delay", t.delay)
+			s.syncLogger.Debug("[p2p-service] Synchronization retry scheduled", "target_height", t.TargetHeight, "delay", t.delay, "cause", cause(err))
 		}
 		return
 	}
@@ -367,6 +369,7 @@ func (s *Service) reportTip(p Progress) {
 	defer s.mu.Unlock()
 	if !s.closed && len(s.peers) != 0 {
 		s.progress = p
+		s.measureSync(p, time.Now())
 	}
 }
 
@@ -505,6 +508,7 @@ func (s *Service) followWith(ctx context.Context, r remote, list []remote, progr
 		saved.linked = hashes[len(hashes)-1]
 		saved.height = headers[len(headers)-1].Height
 		progress.LinkedHeight = saved.height
+		s.syncLog().Debug("[p2p-service] Headers received", "peer_id", r.id.String(), "headers", len(headers), "new_headers", len(headers)-known, "linked_height", saved.height, "target_height", r.status.Height, "percent", percent(saved.height, r.status.Height))
 		if known < len(headers) {
 			s.set(SyncingBlocks)
 		}
@@ -637,6 +641,8 @@ func (s *Service) download(ctx context.Context, cursor *ledger.Branch, r remote,
 				progress.ValidatedHeight = max(progress.ValidatedHeight, headers[offset+i].Height)
 				progress.Dependency = p2p.Hash{}
 				s.reportTip(*progress)
+			} else {
+				s.syncLog().Debug("[p2p-service] Block download or adoption failed", "height", headers[offset+i].Height, "block_id", hashValue(hashes[offset+i]), "peer_id", source.String(), "cause", cause(failure))
 			}
 		}
 		if failure != nil {
@@ -714,5 +720,6 @@ func (s *Service) recoverParents(ctx context.Context, src peer.ID, h block.Heade
 			return false
 		}
 	}
+	s.syncLog().Debug("[p2p-service] Missing parents recovered", "peer_id", src.String(), "blocks", len(path))
 	return true
 }

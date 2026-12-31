@@ -74,6 +74,9 @@ func (s *Service) countClaims(active p2p.Hash, now time.Time) {
 		s.claims.reset = now.Add(claimWindow)
 	}
 	s.claims.held += time.Second
+	if s.claims.held == claimGrace {
+		s.syncLog().Info("[p2p-service] Unproven tip announcements no longer pause mining", "until", s.claims.reset.UTC())
+	}
 }
 
 // Storage errors say nothing about the remote tip.

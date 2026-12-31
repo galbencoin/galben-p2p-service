@@ -4,15 +4,18 @@ package service
 
 import (
 	"bytes"
+	"encoding/json"
 	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/genesis"
 	"galben.org/node/internal/identity"
+	"galben.org/node/internal/p2p"
 )
 
 type logBuffer struct {
@@ -93,5 +96,66 @@ func TestTraceAnnouncement(t *testing.T) {
 	got := logs.String()
 	if strings.Count(got, "Peer chain announcement") != 1 || !strings.Contains(got, `"earliest":0`) || !strings.Contains(got, `"tip":"`) {
 		t.Fatal(got)
+	}
+}
+
+func TestSyncProgressLogging(t *testing.T) {
+	var logs logBuffer
+	s := &Service{syncLogger: slog.New(slog.NewJSONHandler(&logs, nil)), ctx: t.Context()}
+	start := time.Now()
+	report := func(seconds, height, target uint64) {
+		s.measureSync(Progress{ValidatedHeight: height, LinkedHeight: 1000, TargetHeight: target}, start.Add(time.Duration(seconds)*time.Second))
+	}
+	report(0, 100, 1100)
+	report(9, 190, 1100)
+	report(10, 200, 1100)
+	report(19, 290, 1100)
+	report(20, 350, 1100)
+	report(40, 1100, 1100)
+	d := json.NewDecoder(strings.NewReader(logs.String()))
+	for _, want := range []struct {
+		percent, speed float64
+		remaining      time.Duration
+	}{{18.18, 10, 90 * time.Second}, {31.81, 12.5, time.Minute}} {
+		var row struct {
+			Msg       string
+			Linked    uint64 `json:"linked_height"`
+			Percent   float64
+			Speed     float64 `json:"blocks_per_second"`
+			Remaining time.Duration
+		}
+		if err := d.Decode(&row); err != nil || row.Msg != "[p2p-service] Synchronization progress" || row.Linked != 1000 ||
+			row.Percent != want.percent || row.Speed != want.speed || row.Remaining != want.remaining {
+			t.Fatal(row, err)
+		}
+	}
+	if d.More() {
+		t.Fatal("unexpected message", logs.String())
+	}
+	s.finishSync(Synced)
+	if !strings.Contains(logs.String(), `"[p2p-service] Synchronization completed","height":1100,"blocks":1000`) || !s.meter.start.IsZero() {
+		t.Fatal(logs.String())
+	}
+	// A new block of the active chain is only a debug message.
+	start = time.Now()
+	report(0, 1100, 1101)
+	report(0, 1101, 1101)
+	s.finishSync(Synced)
+	if strings.Count(logs.String(), "Synchronization completed") != 1 {
+		t.Fatal(logs.String())
+	}
+}
+
+func TestRelayLogging(t *testing.T) {
+	var logs logBuffer
+	s := &Service{logger: slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))}
+	s.logRelay(p2p.ID{1}, true, nil)
+	s.logRelay(p2p.ID{1}, true, ErrRelayDeferred)
+	if strings.Contains(logs.String(), "tx_id") {
+		t.Fatal("own transaction identified", logs.String())
+	}
+	s.logRelay(p2p.ID{2}, false, nil)
+	if !strings.Contains(logs.String(), `"tx_id":"02`) {
+		t.Fatal(logs.String())
 	}
 }

@@ -147,6 +147,7 @@ func (s *Service) relayTransaction(ctx context.Context, raw []byte, expected *p2
 		s.relayID, s.relayErr = id, err
 	}
 	s.mu.Unlock()
+	s.logRelay(id, expected == nil, err)
 	return err
 }
 
@@ -172,11 +173,12 @@ func (s *Service) startPoolSync(list []remote, from func(peer.ID)) {
 	s.poolRunning = true
 	if !s.runLocked(func() {
 		defer s.finishPoolSync()
-		for _, r := range list[:n] {
+		for i, r := range list[:n] {
 			if s.ctx.Err() != nil {
 				return
 			}
 			from(r.id)
+			s.log().Debug("[p2p-service] Mempool synchronization progress", "peers", i+1, "total", n, "percent", percent(uint64(i+1), uint64(n)), "elapsed", time.Since(now).Round(time.Millisecond))
 		}
 	}) {
 		s.poolRunning = false
@@ -207,6 +209,10 @@ func (s *Service) poolFrom(id peer.ID) {
 	// Stay below the limits that the peer applies to our requests.
 	limit := rate.NewLimiter(90, 8)
 	pages := rate.NewLimiter(9, 1)
+	start, announced, requested := time.Now(), 0, 0
+	defer func() {
+		s.log().Debug("[p2p-service] Mempool of a peer read", "peer_id", id.String(), "announced", announced, "requested", requested, "duration", time.Since(start).Round(time.Millisecond))
+	}()
 	for s.allowed(id) && ctx.Err() == nil {
 		if pages.Wait(ctx) != nil {
 			return
@@ -221,6 +227,7 @@ func (s *Service) poolFrom(id peer.ID) {
 			s.host.Fault(id, 30)
 			return
 		}
+		announced += len(ids)
 		var group sync.WaitGroup
 		for _, hash := range ids {
 			if s.Ledger.PoolRaw(hash) != nil {
@@ -235,6 +242,7 @@ func (s *Service) poolFrom(id peer.ID) {
 				group.Wait()
 				return
 			}
+			requested++
 			group.Add(1)
 			go func() {
 				defer group.Done()
