@@ -44,6 +44,13 @@ func must[T any](v T, e error) T {
 	return v
 }
 
+// testSettings returns small storage settings for a directory and a port.
+func testSettings(dir string, port int) config.Settings {
+	s, _ := config.Defaults()
+	s.DataDir, s.MinFreeDiskGiB, s.DBCacheMiB, s.P2P.Port = dir, 0, 4, port
+	return s
+}
+
 // State returns the current synchronization state.
 func (s *Service) State() State { s.mu.Lock(); defer s.mu.Unlock(); return s.phase }
 
@@ -94,8 +101,7 @@ func node(t testing.TB, g *block.Block, now *atomic.Uint64) *Service {
 }
 func nodeWithLogger(t testing.TB, g *block.Block, now *atomic.Uint64, logger *slog.Logger) *Service {
 	t.Helper()
-	port := freePort(t)
-	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_P2P_PORT": fmt.Sprint(port)}))
+	c := must(testSettings(t.TempDir(), freePort(t)).Resolve())
 	cfg := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: block.ChainID{1}, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}
 	cfg.Consensus.BaseDifficulty = 2
 	c.P2P.MaxPendingHeaders = 3

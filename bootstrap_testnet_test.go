@@ -26,12 +26,9 @@ import (
 
 func bootstrapConfig(t *testing.T) config.Config {
 	t.Helper()
-	port := freePort(t)
-	return must(config.Load(map[string]string{
-		"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0",
-		"GALBEN_DB_CACHE_MIB": "4", "GALBEN_P2P_PORT": fmt.Sprint(port),
-		"GALBEN_P2P_LOCAL_ONLY": "true", "GALBEN_P2P_LISTEN_ADDRESS": "127.0.0.1",
-	}))
+	settings := testSettings(t.TempDir(), freePort(t))
+	settings.P2P.LocalOnly, settings.P2P.ListenAddress = true, "127.0.0.1"
+	return must(settings.Resolve())
 }
 
 func openSeedService(t *testing.T, c config.Config, g *block.Block, logger *slog.Logger, seeds []string) *Service {

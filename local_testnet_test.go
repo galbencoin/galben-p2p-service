@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"galben.org/node/internal/block"
-	"galben.org/node/internal/config"
 	"galben.org/node/internal/genesis"
 	"galben.org/node/internal/identity"
 	"galben.org/node/internal/p2p/peers"
@@ -23,8 +22,9 @@ import (
 
 func localService(t *testing.T, g *block.Block, ip string) *Service {
 	t.Helper()
-	port := freePort(t)
-	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_P2P_PORT": fmt.Sprint(port), "GALBEN_P2P_LOCAL_ONLY": "true", "GALBEN_P2P_LISTEN_ADDRESS": ip}))
+	settings := testSettings(t.TempDir(), freePort(t))
+	settings.P2P.LocalOnly, settings.P2P.ListenAddress = true, ip
+	c := must(settings.Resolve())
 	netConfig := protocol.NetworkConfig{Mode: protocol.TestNetwork, ChainID: block.ChainID{1}, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 2, DifficultyGrowthInterval: 105120}}
 	s, err := OpenWithDiscovery(context.Background(), c, netConfig, must(g.MarshalBinary()), nil, nil, nil, false)
 	if err != nil {
