@@ -16,6 +16,8 @@ This repository is an internal Go module of the Galben node (`galben.org/node/in
 
 `OpenWithDiscovery` validates the configuration, locks the network data directory (`node.lock`), opens the ledger and then starts the P2P host, discovery, gossip and listeners. Only one process can use a data directory at a time. The diagnostic logger, the explicit testnet seeds and the testnet mDNS discovery are optional.
 
+`OpenWithProgress` also accepts a function that receives the progress of the opening, which the ledger and the storage report. This service adds the last stage, `starting_network`. The context interrupts any of them.
+
 `Close` stops network work first, saves the peer book and then closes the ledger and the directory lock. Repeated calls return the same result. Cancelling the parent context stops the work of the service, but the owner must still call `Close`.
 
 By default the service listens with QUIC v1 and TCP on IPv4 and, when available, IPv6. A peer must complete the status exchange with the same chain ID and genesis within 10 seconds. Until then its other requests are rejected.
@@ -33,6 +35,16 @@ By default the service listens with QUIC v1 and TCP on IPv4 and, when available,
 | `Stopping` | The service is closing |
 
 The `Progress` field of `Snapshot` describes the current target. Heights and work announced by peers are claims. Only blocks validated by the local ledger affect chain selection.
+
+The `Estimate` field summarizes the synchronization for a person. Its values are nil while unknown:
+
+| Field | Meaning |
+| --- | --- |
+| `Percent` | Local height compared with the announced one. It is 100 only in `Synced`, and nil in `Offline`, `Discovering` and `PartialCoverage`. |
+| `BlocksPerSecond` | Average of the last 60 seconds. It needs samples of at least 5 seconds. |
+| `RemainingSeconds` | Nil if the speed is zero or unknown |
+
+The announced height is not verified. With short block intervals, the state alternates between `Synced` and `SyncingBlocks`, because a new block can arrive before its activation time.
 
 `Snapshot` returns the diagnostics used by the public node API, and `MaintenanceError` joins the current background errors.
 

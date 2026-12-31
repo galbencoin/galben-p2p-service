@@ -23,6 +23,7 @@ import (
 	"galben.org/node/internal/p2p/gossip"
 	"galben.org/node/internal/p2p/transport"
 	"galben.org/node/internal/protocol"
+	"galben.org/node/internal/storage/disk"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -137,6 +138,7 @@ type Service struct {
 	seen                                             map[p2p.Hash]time.Time
 	claims                                           claimBudget
 	meter                                            syncMeter
+	pruneGiB                                         uint64
 }
 
 // NormalizeBootstrap validates explicit seeds before the service is opened.
@@ -149,10 +151,18 @@ func ValidateMDNS(c config.P2P, enabled bool) error {
 	return discovery.ValidateMDNS(c.LocalOnly, c.ListenAddress, enabled)
 }
 
-// OpenWithDiscovery starts the complete service. It checks all the settings
+// OpenWithDiscovery starts the complete service without reporting its advance.
+func OpenWithDiscovery(parent context.Context, c config.Config, net protocol.NetworkConfig, raw []byte, clock func() uint64, logger *slog.Logger, addresses []string, mdns bool) (*Service, error) {
+	return OpenWithProgress(parent, c, net, raw, clock, logger, addresses, mdns, nil)
+}
+
+// StageNetwork is the last stage of an opening, after those of the storage.
+const StageNetwork = "starting_network"
+
+// OpenWithProgress starts the complete service. It checks all the settings
 // before creating files or opening sockets, and it releases everything if any
-// step fails.
-func OpenWithDiscovery(parent context.Context, c config.Config, net protocol.NetworkConfig, raw []byte, clock func() uint64, logger *slog.Logger, addresses []string, mdns bool) (result *Service, err error) {
+// step fails. Cancelling the context also stops a long recovery of the ledger.
+func OpenWithProgress(parent context.Context, c config.Config, net protocol.NetworkConfig, raw []byte, clock func() uint64, logger *slog.Logger, addresses []string, mdns bool, progress disk.Progress) (result *Service, err error) {
 	if parent == nil {
 		return nil, errors.New("nil service context")
 	}
@@ -221,6 +231,7 @@ func OpenWithDiscovery(parent context.Context, c config.Config, net protocol.Net
 		pending:         map[identity.Address]*rate.Limiter{},
 		relay:           rate.NewLimiter(1<<20, 1<<20),
 		seen:            map[p2p.Hash]time.Time{},
+		pruneGiB:        c.PruneGiB,
 	}
 	if logger != nil {
 		s.logger = logger.With("component", "p2p")
@@ -235,9 +246,12 @@ func OpenWithDiscovery(parent context.Context, c config.Config, net protocol.Net
 			err = errors.Join(err, s.Close())
 		}
 	}()
-	s.Ledger, e = ledger.OpenWithLogger(c, net, raw, nil, clock, logger)
+	s.Ledger, e = ledger.OpenWithProgress(ctx, c, net, raw, nil, clock, logger, progress)
 	if e != nil {
 		return nil, e
+	}
+	if progress != nil {
+		progress(StageNetwork, 0, 0)
 	}
 	// The database lock also excludes standalone ledger users before identity
 	// or peer data is modified.
@@ -315,6 +329,12 @@ func OpenWithDiscovery(parent context.Context, c config.Config, net protocol.Net
 	if e != nil {
 		return nil, e
 	}
+	// Listen converts the cause to text, but the host needs to know whether the
+	// port is in use. This method does the same for one address.
+	listen := func(a ma.Multiaddr) error { return s.host.Network().Listen(a) }
+	if n, ok := s.host.Network().(interface{ AddListenAddr(ma.Multiaddr) error }); ok {
+		listen = n.AddListenAddr
+	}
 	for _, ip := range ips {
 		family := "/ip6/"
 		if ip.Is4() {
@@ -326,7 +346,7 @@ func OpenWithDiscovery(parent context.Context, c config.Config, net protocol.Net
 			if e != nil {
 				return nil, e
 			}
-			if e = s.host.Network().Listen(a); e != nil {
+			if e = listen(a); e != nil {
 				// An explicit address and IPv4 are mandatory. IPv6 is
 				// optional by default.
 				if c.P2P.ListenAddress != "" || ip.Is4() {

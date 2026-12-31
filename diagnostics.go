@@ -1,6 +1,7 @@
 package service
 
 import (
+	"math"
 	"sort"
 	"time"
 
@@ -29,6 +30,49 @@ type PeerInfo struct {
 	LatencyMeasured   bool
 }
 
+// SyncEstimate summarizes the synchronization for a person. The missing values
+// are unknown. Percent is 100 only in the Synced state.
+type SyncEstimate struct {
+	Percent, BlocksPerSecond *float64
+	RemainingSeconds         *uint64
+}
+
+// estimate calculates the summary of a state and its progress. The target is
+// the highest announced one, which no local check supports yet. The caller
+// holds mu.
+func (s *Service) estimate(state State, p Progress, now time.Time) SyncEstimate {
+	var e SyncEstimate
+	switch state {
+	case Synced:
+		// There is no target to divide by.
+		complete := 100.0
+		e.Percent = &complete
+		return e
+	case SyncingHeaders, SyncingBlocks:
+	default:
+		return e
+	}
+	height, target := p.height(), p.TargetHeight
+	if target == 0 {
+		for _, r := range s.peers {
+			target = max(target, r.status.Height)
+		}
+	}
+	if target != 0 {
+		partial := min(percent(height, target), 99.99)
+		e.Percent = &partial
+	}
+	if speed, ok := s.meter.speed(now); ok {
+		rounded := math.Round(speed*100) / 100
+		e.BlocksPerSecond = &rounded
+		if left, ok := remaining(height, target, speed); ok {
+			seconds := uint64(left / time.Second)
+			e.RemainingSeconds = &seconds
+		}
+	}
+	return e
+}
+
 // Snapshot is a diagnostic view of the service.
 type Snapshot struct {
 	PeerID           string
@@ -38,6 +82,9 @@ type Snapshot struct {
 	Chain            ledger.ChainSnapshot
 	State            State
 	Progress         Progress
+	Estimate         SyncEstimate
+	PruneGiB         uint64
+	Earliest         uint64
 	Peers            []PeerInfo
 	MaintenanceError error
 }
@@ -49,6 +96,7 @@ func (s *Service) Snapshot() Snapshot {
 		PeerID: s.host.ID().String(), ChainID: s.net.ChainID,
 		Genesis:         s.net.GenesisBlockHash,
 		ListenAddresses: []string{}, Peers: []PeerInfo{},
+		PruneGiB: s.pruneGiB, Earliest: s.Ledger.Earliest(),
 	}
 	// Do not acquire transport locks while holding the service mutex: its
 	// connection notifications also acquire that mutex.
@@ -91,6 +139,9 @@ func (s *Service) Snapshot() Snapshot {
 		}
 	} else {
 		d.ListenAddresses = []string{}
+	}
+	if accepted != 0 {
+		d.Estimate = s.estimate(d.State, d.Progress, time.Now())
 	}
 	s.mu.Unlock()
 	for i := range d.Peers {

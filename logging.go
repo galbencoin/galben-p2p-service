@@ -132,42 +132,108 @@ const (
 	syncBlocks   = 10
 )
 
+// The speed is the average of speedWindow. It is unknown until the samples
+// cover minSpeedWindow. The samples are at least sampleInterval apart.
+const (
+	speedWindow    = time.Minute
+	minSpeedWindow = 5 * time.Second
+	sampleInterval = time.Second
+)
+
+// syncSample is the height reached at a moment.
+type syncSample struct {
+	at     time.Time
+	height uint64
+}
+
 // syncMeter measures the synchronization across rounds, because a peer can
 // announce another tip before its branch is complete. The service protects it
 // with mu.
 type syncMeter struct {
 	start, last time.Time
 	from, to    uint64
+	samples     []syncSample
+}
+
+// sample records the current height. The last sample is always the latest one,
+// so a stopped download is seen as such.
+func (m *syncMeter) sample(now time.Time) {
+	x := syncSample{now, m.to}
+	if n := len(m.samples); n > 1 && now.Sub(m.samples[n-2].at) < sampleInterval {
+		m.samples[n-1] = x
+	} else {
+		m.samples = append(m.samples, x)
+	}
+	// Keep one sample from before the window, which gives the height at its
+	// beginning.
+	for len(m.samples) > 1 && now.Sub(m.samples[1].at) >= speedWindow {
+		m.samples = m.samples[1:]
+	}
+}
+
+// speed returns the blocks per second of the last window.
+func (m *syncMeter) speed(now time.Time) (float64, bool) {
+	if len(m.samples) == 0 {
+		return 0, false
+	}
+	first := m.samples[0]
+	for _, x := range m.samples[1:] {
+		if now.Sub(x.at) < speedWindow {
+			break
+		}
+		first = x
+	}
+	elapsed := min(now.Sub(first.at), speedWindow)
+	if elapsed < minSpeedWindow {
+		return 0, false
+	}
+	return float64(m.to-first.height) / elapsed.Seconds(), true
+}
+
+// remaining returns the time left at a speed, if it is known.
+func remaining(height, target uint64, speed float64) (time.Duration, bool) {
+	if speed <= 0 || target <= height {
+		return 0, false
+	}
+	// The product of a huge claim and a low speed must not overflow.
+	left := float64(target-height) / speed
+	return time.Duration(left) * time.Second, left < float64(math.MaxInt64/time.Second)
+}
+
+// height returns the height that a synchronization has reached.
+func (p Progress) height() uint64 {
+	if p.ValidatedHeight == 0 {
+		return p.LocalHeight
+	}
+	return p.ValidatedHeight
 }
 
 // measureSync reports the progress of the current target if the interval has
 // passed. Heights come from local validation, but the target is a peer claim.
 // The caller holds mu.
 func (s *Service) measureSync(p Progress, now time.Time) {
-	height := p.ValidatedHeight
-	if height == 0 {
-		height = p.LocalHeight
-	}
+	height := p.height()
 	m := &s.meter
 	// A branch that starts below the active tip begins another measurement.
 	if m.start.IsZero() || height < m.from {
 		*m = syncMeter{start: now, last: now, from: height}
 	}
 	m.to = max(m.to, height)
+	m.sample(now)
 	// Following new blocks one by one leaves nothing to report.
 	if now.Sub(m.last) < syncInterval || p.TargetHeight <= height {
 		return
 	}
 	m.last = now
 	elapsed, blocks := now.Sub(m.start), height-m.from
-	speed := float64(blocks) / elapsed.Seconds()
+	speed, known := m.speed(now)
 	args := []any{"validated_height", height, "linked_height", max(p.LinkedHeight, height), "target_height", p.TargetHeight, "percent", percent(height, p.TargetHeight),
-		"blocks", blocks, "blocks_per_second", math.Round(speed*100) / 100, "elapsed", elapsed.Round(time.Second)}
-	if blocks != 0 {
-		// The product of a huge claim and a low speed must not overflow.
-		if left := float64(p.TargetHeight-height) / speed; left < float64(math.MaxInt64/time.Second) {
-			args = append(args, "remaining", time.Duration(left)*time.Second)
-		}
+		"blocks", blocks, "elapsed", elapsed.Round(time.Second)}
+	if known {
+		args = append(args, "blocks_per_second", math.Round(speed*100)/100)
+	}
+	if left, ok := remaining(height, p.TargetHeight, speed); ok {
+		args = append(args, "remaining", left)
 	}
 	s.syncLog().Info("[p2p-service] Synchronization progress", args...)
 }
