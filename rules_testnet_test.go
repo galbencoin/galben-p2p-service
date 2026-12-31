@@ -43,7 +43,7 @@ func TestRulesSyncAndCompactRelay(t *testing.T) {
 	open := func() *Service {
 		cfg := bootstrapConfig(t)
 		cfg.ReconstructionTimeout = 5 * time.Second
-		s := must(Open(context.Background(), cfg, net, must(g.MarshalBinary()), now.Load))
+		s := must(OpenWithDiscovery(context.Background(), cfg, net, must(g.MarshalBinary()), now.Load, nil, nil, false))
 		t.Cleanup(func() {
 			if err := s.Close(); err != nil {
 				t.Error(err)
@@ -63,7 +63,7 @@ func TestRulesSyncAndCompactRelay(t *testing.T) {
 			binary.BigEndian.PutUint64(nonce[8:], i)
 			hash := crypto.SHA3Sum512(append(p[:], nonce[:]...))
 			if bytes.Compare(hash[:], p[len(p)-block.TargetSize:]) < 0 {
-				raw, result := a.Ledger.Complete(job, nonce, key)
+				raw, result := a.Ledger.CompleteFresh(job, nonce, key)
 				if result.Status != validation.PendingActivation {
 					t.Fatal(result)
 				}
@@ -77,7 +77,7 @@ func TestRulesSyncAndCompactRelay(t *testing.T) {
 		raw := build(nil)
 		if i == 11 {
 			wire := must(compact.Encode(raw))
-			if _, err := compact.Decode(wire); err == nil {
+			if _, err := compact.DecodeWithRules(wire, block.DefaultRules()); err == nil {
 				t.Fatal("default compact decoder accepted missing stake")
 			}
 			c := must(compact.DecodeWithRules(wire, net.Rules))

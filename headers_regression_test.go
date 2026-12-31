@@ -155,7 +155,7 @@ func TestInvalidBlockBlame(t *testing.T) {
 				return headerPage(b.Header), func() {}, nil
 			}
 			fetch := func(ctx context.Context, id p2p.Hash, _ []peer.ID, _ bool) (frame, error) {
-				return s.downloadBlock(ctx, id, "sender", func(context.Context, peer.ID, byte, []byte) ([]byte, func(), error) {
+				return s.downloadFrom(ctx, id, []peer.ID{"sender"}, func(context.Context, peer.ID, byte, []byte) ([]byte, func(), error) {
 					if tc.stopped {
 						s.Ledger.BeginClose()
 					}
@@ -183,7 +183,7 @@ func TestActiveChainSkipped(t *testing.T) {
 	const fork, height = 4, 9
 	shared := extend(t, source, k, &clock, fork)
 	now.Store(clock.Load())
-	if e := local.Ledger.Adopt(shared); e != nil {
+	if e := adopt(local.Ledger, shared); e != nil {
 		t.Fatal(e)
 	}
 	extend(t, local, must(identity.GenerateKey()), &now, height-fork)

@@ -44,6 +44,34 @@ func must[T any](v T, e error) T {
 	return v
 }
 
+// State returns the current synchronization state.
+func (s *Service) State() State { s.mu.Lock(); defer s.mu.Unlock(); return s.phase }
+
+// Progress returns the synchronization target that is being processed.
+func (s *Service) Progress() Progress {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.progress.copy()
+}
+
+// TipProgress returns diagnostics for distinct remote alternatives.
+func (s *Service) TipProgress() map[p2p.Hash]Progress {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[p2p.Hash]Progress, len(s.tips))
+	for id, t := range s.tips {
+		out[id] = t.Progress.copy()
+	}
+	return out
+}
+
+// adopt evaluates consecutive frames as one branch.
+func adopt(l *ledger.Ledger, frames [][]byte) error {
+	c := l.Branch()
+	defer c.Close()
+	return c.Adopt(frames)
+}
+
 // freePort returns a port that is available for both TCP and QUIC.
 func freePort(t testing.TB) int {
 	t.Helper()
@@ -71,7 +99,7 @@ func nodeWithLogger(t testing.TB, g *block.Block, now *atomic.Uint64, logger *sl
 	cfg := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: block.ChainID{1}, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}
 	cfg.Consensus.BaseDifficulty = 2
 	c.P2P.MaxPendingHeaders = 3
-	s, e := OpenWithLogger(context.Background(), c, cfg, must(g.MarshalBinary()), now.Load, logger)
+	s, e := OpenWithDiscovery(context.Background(), c, cfg, must(g.MarshalBinary()), now.Load, logger, nil, false)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -120,7 +148,7 @@ func mine(t testing.TB, s *Service, k *identity.PrivateKey) []byte {
 			break
 		}
 	}
-	raw, r := s.Ledger.Complete(j, n, k)
+	raw, r := s.Ledger.CompleteFresh(j, n, k)
 	if r.Status != validation.PendingActivation {
 		t.Fatal(r)
 	}
@@ -134,8 +162,8 @@ func TestNetwork(t *testing.T) {
 	a := node(t, g, &now)
 	b := node(t, g, &now)
 	raw := mine(t, a, k)
-	c := must(compact.Decode(must(compact.Encode(raw))))
-	if !bytes.Equal(must(c.Assemble(chain)), raw) {
+	c := must(compact.DecodeWithRules(must(compact.Encode(raw)), block.DefaultRules()))
+	if !bytes.Equal(must(c.AssembleWithRules(chain, block.DefaultRules())), raw) {
 		t.Fatal("compact mismatch")
 	}
 	now.Store(block.MinimumBlockInterval)
@@ -224,7 +252,7 @@ func relayFixture(t *testing.T, known bool) (source, relay, sink *Service, raw [
 		}
 	}
 	raw = mine(t, source, k)
-	if c := must(compact.Decode(must(compact.Encode(raw)))); len(c.Missing) != 4 {
+	if c := must(compact.DecodeWithRules(must(compact.Encode(raw)), block.DefaultRules())); len(c.Missing) != 4 {
 		t.Fatal("withdrawals not included", len(c.Missing))
 	}
 	return
@@ -305,7 +333,7 @@ func TestRelayDecision(t *testing.T) {
 func TestMismatchedShortID(t *testing.T) {
 	source, relay, _, raw := relayFixture(t, false)
 	hash := p2p.Hash(raw[:block.HashSize])
-	list := must(compact.Decode(must(compact.Encode(raw)))).Missing
+	list := must(compact.DecodeWithRules(must(compact.Encode(raw)), block.DefaultRules())).Missing
 	request := func(list ...compact.Entry) error {
 		_, done, e := relay.host.Request(t.Context(), source.host.ID(), p2p.MessageGetBlockTxs, compact.Request(hash, list))
 		if done != nil {
@@ -601,7 +629,7 @@ func TestPartialCoverage(t *testing.T) {
 			raw = extend(b, &remoteClock, other)
 		}
 		local.Store(max(local.Load(), remoteClock.Load()))
-		if err := a.Ledger.Adopt([][]byte{raw}); err != nil {
+		if err := adopt(a.Ledger, [][]byte{raw}); err != nil {
 			t.Fatal(err)
 		}
 		status := b.Ledger.NetworkStatus()
@@ -1046,7 +1074,7 @@ func TestDownloadedFrameAdoption(t *testing.T) {
 	releases := 0
 	download := func() frame {
 		reply := bytes.Clone(raw)
-		f := must(target.downloadBlock(target.ctx, id, "source", func(context.Context, peer.ID, byte, []byte) ([]byte, func(), error) {
+		f := must(target.downloadFrom(target.ctx, id, []peer.ID{"source"}, func(context.Context, peer.ID, byte, []byte) ([]byte, func(), error) {
 			return reply, func() { releases++ }, nil
 		}))
 		if f.decoded == nil || f.decoded.Hash() != id {

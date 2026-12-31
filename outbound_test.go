@@ -72,7 +72,7 @@ func TestSharedBlockSlots(t *testing.T) {
 		}
 		wait, stop := context.WithCancel(ctx)
 		go func() {
-			_, err := s.downloadBlock(wait, p2p.Hash{5}, "c", request)
+			_, err := s.downloadFrom(wait, p2p.Hash{5}, []peer.ID{"c"}, request)
 			done <- err
 		}()
 		synctest.Wait()

@@ -264,11 +264,6 @@ func (s *Service) full(ctx context.Context, id p2p.Hash, ids []peer.ID) (frame, 
 	return frame{}, last
 }
 
-// downloadBlock downloads a block from a single peer.
-func (s *Service) downloadBlock(ctx context.Context, id p2p.Hash, src peer.ID, request blockRequester) (frame, error) {
-	return s.downloadFrom(ctx, id, []peer.ID{src}, request)
-}
-
 // downloadFrom downloads a block from the first available source and decodes
 // it. The returned frame holds the memory permit.
 func (s *Service) downloadFrom(ctx context.Context, id p2p.Hash, ids []peer.ID, request blockRequester) (frame, error) {

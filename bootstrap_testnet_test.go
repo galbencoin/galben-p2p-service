@@ -37,7 +37,7 @@ func bootstrapConfig(t *testing.T) config.Config {
 func openSeedService(t *testing.T, c config.Config, g *block.Block, logger *slog.Logger, seeds []string) *Service {
 	t.Helper()
 	netConfig := protocol.NetworkConfig{Mode: protocol.TestNetwork, ChainID: block.ChainID{1}, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 2, DifficultyGrowthInterval: 105120}}
-	s, err := OpenWithBootstrap(context.Background(), c, netConfig, must(g.MarshalBinary()), nil, logger, seeds)
+	s, err := OpenWithDiscovery(context.Background(), c, netConfig, must(g.MarshalBinary()), nil, logger, seeds, false)
 	if err != nil {
 		t.Fatal(err)
 	}

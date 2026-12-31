@@ -14,13 +14,7 @@ This repository is an internal Go module of the Galben node (`galben.org/node/in
 
 ## Lifecycle
 
-`Open` and its variants validate the configuration, lock the network data directory (`node.lock`), open the ledger and then start the P2P host, discovery, gossip and listeners. Only one process can use a data directory at a time.
-
-| Function | Adds |
-| --- | --- |
-| `OpenWithLogger` | A diagnostic logger |
-| `OpenWithBootstrap` | Explicit testnet seeds |
-| `OpenWithDiscovery` | Optional testnet mDNS discovery |
+`OpenWithDiscovery` validates the configuration, locks the network data directory (`node.lock`), opens the ledger and then starts the P2P host, discovery, gossip and listeners. Only one process can use a data directory at a time. The diagnostic logger, the explicit testnet seeds and the testnet mDNS discovery are optional.
 
 `Close` stops network work first, saves the peer book and then closes the ledger and the directory lock. Repeated calls return the same result. Cancelling the parent context stops the work of the service, but the owner must still call `Close`.
 
@@ -38,7 +32,7 @@ By default the service listens with QUIC v1 and TCP on IPv4 and, when available,
 | `Synced` | No pending work with the accepted peers |
 | `Stopping` | The service is closing |
 
-`Progress` describes the current target and `TipProgress` lists every distinct alternative. Heights and work announced by peers are claims. Only blocks validated by the local ledger affect chain selection.
+The `Progress` field of `Snapshot` describes the current target. Heights and work announced by peers are claims. Only blocks validated by the local ledger affect chain selection.
 
 `Snapshot` returns the diagnostics used by the public node API, and `MaintenanceError` joins the current background errors.
 
@@ -80,7 +74,7 @@ An announced tip without local evidence can pause mining for up to two minutes p
 - There is no better validated branch and no local storage failure.
 - The announced tip did not extend the active chain in the last two minutes.
 
-Valid blocks of a side branch are not evidence until the branch has more work than the active chain, because blocks at low heights cost very little. `Progress` and `MaintenanceError` still report the tip.
+Valid blocks of a side branch are not evidence until the branch has more work than the active chain, because blocks at low heights cost very little. `Snapshot` and `MaintenanceError` still report the tip.
 
 ## Flow
 
@@ -164,7 +158,7 @@ import (
 
 // run keeps a node connected until ctx ends and logs its state.
 func run(ctx context.Context, c config.Config, net protocol.NetworkConfig, genesis []byte) (err error) {
-	s, err := service.OpenWithLogger(ctx, c, net, genesis, nil, slog.Default())
+	s, err := service.OpenWithDiscovery(ctx, c, net, genesis, nil, slog.Default(), nil, false)
 	if err != nil {
 		return err
 	}

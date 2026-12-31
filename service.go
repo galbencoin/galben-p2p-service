@@ -80,28 +80,10 @@ type Progress struct {
 	LocalHeight                   uint64
 }
 
-// Progress returns the synchronization target that is being processed.
-func (s *Service) Progress() Progress {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.progress.copy()
-}
-
 // copy returns a value that does not share the list of sources.
 func (p Progress) copy() Progress {
 	p.Sources = append([]peer.ID(nil), p.Sources...)
 	return p
-}
-
-// TipProgress returns diagnostics for distinct remote alternatives.
-func (s *Service) TipProgress() map[p2p.Hash]Progress {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make(map[p2p.Hash]Progress, len(s.tips))
-	for id, t := range s.tips {
-		out[id] = t.Progress.copy()
-	}
-	return out
 }
 
 // Service joins the ledger with the network. The mutex protects the table of
@@ -156,24 +138,9 @@ type Service struct {
 	claims                                           claimBudget
 }
 
-// Open starts the service without a logger.
-func Open(parent context.Context, c config.Config, net protocol.NetworkConfig, raw []byte, clock func() uint64) (result *Service, err error) {
-	return OpenWithLogger(parent, c, net, raw, clock, nil)
-}
-
-// OpenWithLogger starts the service with a diagnostic logger.
-func OpenWithLogger(parent context.Context, c config.Config, net protocol.NetworkConfig, raw []byte, clock func() uint64, logger *slog.Logger) (result *Service, err error) {
-	return OpenWithBootstrap(parent, c, net, raw, clock, logger, nil)
-}
-
 // NormalizeBootstrap validates explicit seeds before the service is opened.
 func NormalizeBootstrap(c config.P2P, addresses []string) ([]string, error) {
 	return discovery.NormalizeBootstrap(addresses, c.LocalOnly, c.MaxKnownPeers)
-}
-
-// OpenWithBootstrap starts the service with explicit testnet seeds.
-func OpenWithBootstrap(parent context.Context, c config.Config, net protocol.NetworkConfig, raw []byte, clock func() uint64, logger *slog.Logger, addresses []string) (result *Service, err error) {
-	return OpenWithDiscovery(parent, c, net, raw, clock, logger, addresses, false)
 }
 
 // ValidateMDNS validates the opt-in LAN discovery policy before opening data.
@@ -453,9 +420,6 @@ func (s *Service) Close() error {
 	})
 	return s.closeErr
 }
-
-// State returns the current synchronization state.
-func (s *Service) State() State { s.mu.Lock(); defer s.mu.Unlock(); return s.phase }
 
 // set changes the state, or selects Offline if there are no peers.
 func (s *Service) set(st State) {

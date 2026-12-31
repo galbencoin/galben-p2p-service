@@ -31,7 +31,7 @@ func nodeAt(t *testing.T, dir string, g *block.Block, now *atomic.Uint64) *Servi
 	port := freePort(t)
 	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": dir, "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4", "GALBEN_P2P_PORT": fmt.Sprint(port)}))
 	cfg := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: block.ChainID{1}, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 2, DifficultyGrowthInterval: 105120}}
-	s := must(Open(context.Background(), c, cfg, must(g.MarshalBinary()), now.Load))
+	s := must(OpenWithDiscovery(context.Background(), c, cfg, must(g.MarshalBinary()), now.Load, nil, nil, false))
 	t.Cleanup(func() {
 		if err := s.Close(); err != nil {
 			t.Error(err)
@@ -72,7 +72,7 @@ func TestDamagedBodyRepairedByPeer(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := remoteNode.Ledger.Adopt(frames); err != nil {
+	if err := adopt(remoteNode.Ledger, frames); err != nil {
 		t.Fatal(err)
 	}
 	id := damageBody(t, local, dir, frames[0])
@@ -114,7 +114,7 @@ func TestDownloadReplacesDamagedBody(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := local.Ledger.Adopt(frames[:1]); err != nil {
+	if err := adopt(local.Ledger, frames[:1]); err != nil {
 		t.Fatal(err)
 	}
 	damaged := damageBody(t, local, dir, frames[0])

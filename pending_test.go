@@ -154,7 +154,7 @@ func TestInvalidAnnouncementPenalty(t *testing.T) {
 	// Another encoding of the same block must not repeat the validation.
 	short := append([]byte{p2p.CompactModeShort}, announcement[1:p2p.CompactBlockPrefixSize]...)
 	short = append(short, make([]byte, 8*len(b.Body))...)
-	if _, e := compact.Decode(short); e != nil {
+	if _, e := compact.DecodeWithRules(short, block.DefaultRules()); e != nil {
 		t.Fatal("fixture", e)
 	}
 	if s.validate(t.Context(), "other", p2p.MessageCompactBlock, short) || s.host.Guard.Penalize("other", 49) {

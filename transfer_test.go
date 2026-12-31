@@ -35,7 +35,7 @@ func TestDownloadBudget(t *testing.T) {
 		s := &Service{host: &transport.Transport{Memory: budget, Guard: peers.New(config.P2P{})}, downloads: make(chan struct{}, 1)}
 		s.net = protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: block.ChainID{1}, GenesisBlockHash: g.Hash}
 		reply := bytes.Clone(raw)
-		f, err := s.downloadBlock(t.Context(), g.Hash, "source", func(context.Context, peer.ID, byte, []byte) ([]byte, func(), error) {
+		f, err := s.downloadFrom(t.Context(), g.Hash, []peer.ID{"source"}, func(context.Context, peer.ID, byte, []byte) ([]byte, func(), error) {
 			return reply, budget.Acquire(len(reply)), nil
 		})
 		if capacity < cost {

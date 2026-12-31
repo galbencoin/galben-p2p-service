@@ -33,7 +33,7 @@ func TestLongHeaderSync(t *testing.T) {
 		cfg.P2P.MaxPendingHeaders = 3
 		cfg.P2P.MaxConcurrentBlockDownloads = 4
 		cfg.P2P.MemoryMiB = 1088
-		s := must(Open(context.Background(), cfg, net, must(g.MarshalBinary()), now.Load))
+		s := must(OpenWithDiscovery(context.Background(), cfg, net, must(g.MarshalBinary()), now.Load, nil, nil, false))
 		t.Cleanup(func() {
 			if err := s.Close(); err != nil {
 				t.Error(err)
