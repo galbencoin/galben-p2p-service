@@ -30,26 +30,49 @@ type PeerInfo struct {
 	LatencyMeasured   bool
 }
 
+// tipMargin is the distance to the announced height of a node that has the whole
+// chain and only waits for the next blocks.
+const tipMargin = 2
+
+// synchronized reports whether the node has the current chain, as far as its
+// peers know. The state alone cannot tell, because the synchronizing ones also
+// cover a new block that waits for its activation time. An unproven tip does not
+// count after its time in MiningReady. The caller holds mu, and must have checked
+// that an accepted peer is connected.
+func (s *Service) synchronized(active p2p.Hash, height uint64, now time.Time) bool {
+	switch s.phase {
+	case Synced:
+		return true
+	case SyncingHeaders, SyncingBlocks:
+		ahead := false
+		for _, r := range s.peers {
+			ahead = ahead || r.status.Height > height+tipMargin
+		}
+		if !ahead {
+			return true
+		}
+	}
+	return s.ignoresClaims(active, now)
+}
+
 // SyncEstimate summarizes the synchronization for a person. The missing values
-// are unknown. Percent is 100 only in the Synced state.
+// are unknown. Percent is 100 only while the node is synchronized.
 type SyncEstimate struct {
 	Percent, BlocksPerSecond *float64
 	RemainingSeconds         *uint64
 }
 
 // estimate calculates the summary of a state and its progress. The target is
-// the highest announced one, which no local check supports yet. The caller
-// holds mu.
-func (s *Service) estimate(state State, p Progress, now time.Time) SyncEstimate {
+// the highest announced one, which no local check supports yet. A synchronized
+// node has nothing left to measure. The caller holds mu.
+func (s *Service) estimate(state State, synchronized bool, p Progress, now time.Time) SyncEstimate {
 	var e SyncEstimate
-	switch state {
-	case Synced:
-		// There is no target to divide by.
+	if synchronized {
 		complete := 100.0
 		e.Percent = &complete
 		return e
-	case SyncingHeaders, SyncingBlocks:
-	default:
+	}
+	if state != SyncingHeaders && state != SyncingBlocks {
 		return e
 	}
 	height, target := p.height(), p.TargetHeight
@@ -81,6 +104,7 @@ type Snapshot struct {
 	Genesis          p2p.Hash
 	Chain            ledger.ChainSnapshot
 	State            State
+	Synchronized     bool
 	Progress         Progress
 	Estimate         SyncEstimate
 	PruneGiB         uint64
@@ -124,6 +148,7 @@ func (s *Service) Snapshot() Snapshot {
 		}
 		p.Connections = append(p.Connections, ConnectionInfo{Direction: direction.String(), RemoteAddress: c.RemoteMultiaddr().String()})
 	}
+	view := s.Ledger.View()
 	s.mu.Lock()
 	d.State, d.Progress = s.phase, s.progress.copy()
 	accepted := 0
@@ -141,7 +166,9 @@ func (s *Service) Snapshot() Snapshot {
 		d.ListenAddresses = []string{}
 	}
 	if accepted != 0 {
-		d.Estimate = s.estimate(d.State, d.Progress, time.Now())
+		now := time.Now()
+		d.Synchronized = s.synchronized(view.Tip(), view.Height(), now)
+		d.Estimate = s.estimate(d.State, d.Synchronized, d.Progress, now)
 	}
 	s.mu.Unlock()
 	for i := range d.Peers {

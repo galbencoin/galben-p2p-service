@@ -40,11 +40,17 @@ The `Estimate` field summarizes the synchronization for a person. Its values are
 
 | Field | Meaning |
 | --- | --- |
-| `Percent` | Local height compared with the announced one. It is 100 only in `Synced`, and nil in `Offline`, `Discovering` and `PartialCoverage`. |
+| `Percent` | Local height compared with the announced one. It is 100 only while `Synchronized` is true, and nil if there is no download to measure. |
 | `BlocksPerSecond` | Average of the last 60 seconds. It needs samples of at least 5 seconds. |
 | `RemainingSeconds` | Nil if the speed is zero or unknown |
 
-The announced height is not verified. With short block intervals, the state alternates between `Synced` and `SyncingBlocks`, because a new block can arrive before its activation time.
+The announced height is not verified.
+
+`Synchronized` reports whether the node has the current chain, as far as its peers know. The state cannot tell it alone: with short block intervals it alternates between `Synced` and `SyncingBlocks`, because a new block can arrive before its activation time. It is true with an accepted peer connected, if one of these conditions holds:
+
+- The state is `Synced`.
+- The state is `SyncingHeaders` or `SyncingBlocks`, and no peer announces a height more than 2 blocks above the local one.
+- Only unproven tips remain, and they no longer pause mining. [Mining readiness](#mining-readiness) describes when.
 
 `Snapshot` returns the diagnostics used by the public node API, and `MaintenanceError` joins the current background errors.
 

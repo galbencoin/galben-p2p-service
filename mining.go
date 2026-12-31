@@ -55,6 +55,16 @@ func (s *Service) compareClaims(active p2p.Hash, now time.Time) (agreed, unprove
 	return agreed, unproven, blocked
 }
 
+// ignoresClaims reports whether only unproven tips keep the node from being
+// synchronized, and they have used up their time. The caller holds mu.
+func (s *Service) ignoresClaims(active p2p.Hash, now time.Time) bool {
+	if s.phase == Synced || s.claims.held < claimGrace {
+		return false
+	}
+	agreed, unproven, blocked := s.compareClaims(active, now)
+	return agreed && unproven && !blocked
+}
+
 // countClaims runs once per second. A claim that never ends does not renew
 // the budget at the end of the window.
 func (s *Service) countClaims(active p2p.Hash, now time.Time) {
@@ -113,11 +123,7 @@ func (s *Service) MiningReady(allowOffline bool) bool {
 	s.mu.Lock()
 	phase, peers, syncErr := s.phase, len(s.peers), s.progress.Err
 	stopped := s.closed || s.ctx.Err() != nil
-	ignored := false
-	if phase != Synced && s.claims.held >= claimGrace {
-		agreed, unproven, blocked := s.compareClaims(active, time.Now())
-		ignored = agreed && unproven && !blocked
-	}
+	ignored := s.ignoresClaims(active, time.Now())
 	s.mu.Unlock()
 	if stopped || s.Ledger.HasPendingActivation() {
 		return false
