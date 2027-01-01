@@ -153,7 +153,7 @@ require (
 	galben.org/node/internal/monetary v1.0.1-0.20270101014800-dee34fb02609
 	galben.org/node/internal/p2p v1.0.1-0.20270101015331-b12f326ff3bf
 	galben.org/node/internal/p2p/compact v1.0.1-0.20270101015414-14afe2cea3ae
-	galben.org/node/internal/p2p/discovery v1.0.1-0.20270101155809-7dba7dd0ba9f
+	galben.org/node/internal/p2p/discovery v1.0.1-0.20270101212858-8b1a03d9710f
 	galben.org/node/internal/p2p/gossip v1.0.1-0.20270101155605-d2569b7614a8
 	galben.org/node/internal/p2p/peers v1.0.1-0.20270101155747-d944d20062b1
 	galben.org/node/internal/p2p/sync v1.0.1-0.20270101015447-a9fa0c1b5c39

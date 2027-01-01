@@ -26,8 +26,8 @@ galben.org/node/internal/p2p v1.0.1-0.20270101015331-b12f326ff3bf h1:IJkB+I6pNNF
 galben.org/node/internal/p2p v1.0.1-0.20270101015331-b12f326ff3bf/go.mod h1:Kb4qbLfsI+J2gLljl9+r4BVim5Un8K/b/ukZlkewjl0=
 galben.org/node/internal/p2p/compact v1.0.1-0.20270101015414-14afe2cea3ae h1:h7IPOGoNMp3AtZb27AwXGHEMX/qUAEopyBGrYq9y/FY=
 galben.org/node/internal/p2p/compact v1.0.1-0.20270101015414-14afe2cea3ae/go.mod h1:hihMYAsGXcBzLsrvsb0OzZLvNlmta0K6veJpPm0Cmiw=
-galben.org/node/internal/p2p/discovery v1.0.1-0.20270101155809-7dba7dd0ba9f h1:5lxtzhrqyJAcIAbGSQKcsHTqH5r1Q1CzMq/MDJX/hiM=
-galben.org/node/internal/p2p/discovery v1.0.1-0.20270101155809-7dba7dd0ba9f/go.mod h1:Q42ewkf1+pHBa0czwUXnSXsiGq0FseowV5T+h4NnHF8=
+galben.org/node/internal/p2p/discovery v1.0.1-0.20270101212858-8b1a03d9710f h1:ZoDvcNIaIZ5YYn1wpSzIoB1xNwBpL3BR0pZyYcFfvHI=
+galben.org/node/internal/p2p/discovery v1.0.1-0.20270101212858-8b1a03d9710f/go.mod h1:Q42ewkf1+pHBa0czwUXnSXsiGq0FseowV5T+h4NnHF8=
 galben.org/node/internal/p2p/gossip v1.0.1-0.20270101155605-d2569b7614a8 h1:BlHg6uhwBoZxBFfDpBYdfmclysTKYf7TFeY4QjICw5Y=
 galben.org/node/internal/p2p/gossip v1.0.1-0.20270101155605-d2569b7614a8/go.mod h1:QiXzcfZjMwb39RwBeTNQ0RGmZ7qsnlZkpr9XhDtl6z8=
 galben.org/node/internal/p2p/peers v1.0.1-0.20270101155747-d944d20062b1 h1:EBcpAs17lAby9H80UllIK8ekVmzOddK8VhnpbRjJu0c=
