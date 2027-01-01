@@ -4,7 +4,10 @@ package service
 
 import (
 	"bytes"
+	"context"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
@@ -16,6 +19,7 @@ import (
 	"galben.org/node/internal/genesis"
 	"galben.org/node/internal/identity"
 	"galben.org/node/internal/p2p"
+	"galben.org/node/internal/p2p/gossip"
 )
 
 type logBuffer struct {
@@ -54,7 +58,10 @@ func TestServiceLogging(t *testing.T) {
 	if err := a.Ledger.Process(); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "height log", func() bool { return strings.Contains(logs.String(), "Chain tip changed") })
+	tip := a.Ledger.View().Tip()
+	waitFor(t, "height log", func() bool {
+		return strings.Contains(logs.String(), `"msg":"[p2p-service] Chain tip changed","component":"sync","height":1,"tip":"`+hex.EncodeToString(tip[:])+`"`)
+	})
 	if err := a.host.Network().ClosePeer(b.host.ID()); err != nil {
 		t.Fatal(err)
 	}
@@ -157,5 +164,17 @@ func TestRelayLogging(t *testing.T) {
 	s.logRelay(p2p.ID{2}, false, nil)
 	if !strings.Contains(logs.String(), `"tx_id":"02`) {
 		t.Fatal(logs.String())
+	}
+}
+
+func TestRelayCause(t *testing.T) {
+	for want, err := range map[string]error{
+		"no_gossip_peers": errors.Join(gossip.ErrNoPeers, context.DeadlineExceeded),
+		"timeout":         context.DeadlineExceeded,
+		"memory_budget":   p2p.ErrBusy,
+	} {
+		if got := RelayCause(err); got != want {
+			t.Fatal(got, want)
+		}
 	}
 }

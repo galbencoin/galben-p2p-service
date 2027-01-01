@@ -722,7 +722,7 @@ func (s *Service) loop() {
 		view := s.Ledger.View()
 		current := view.Tip()
 		if previous != current && s.syncLogger != nil {
-			s.syncLogger.Info("[p2p-service] Chain tip changed", "height", view.Height())
+			s.syncLogger.Info("[p2p-service] Chain tip changed", "height", view.Height(), "tip", hashValue(current))
 		}
 		s.countClaims(current, time.Now())
 		pending := s.Ledger.HasPendingActivation()

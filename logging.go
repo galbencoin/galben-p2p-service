@@ -10,6 +10,7 @@ import (
 
 	"galben.org/node/internal/ledger"
 	"galben.org/node/internal/p2p"
+	"galben.org/node/internal/p2p/gossip"
 	"galben.org/node/internal/p2p/transport"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -60,6 +61,8 @@ func cause(err error) string {
 		return "no_source"
 	case errors.Is(err, ErrBodyUnavailable):
 		return "body_unavailable"
+	case errors.Is(err, gossip.ErrNoPeers):
+		return "no_gossip_peers"
 	case errors.As(err, &file):
 		return "local_file"
 	}
@@ -68,6 +71,9 @@ func cause(err error) string {
 	}
 	return transport.Cause(err)
 }
+
+// RelayCause returns the stable category of an error of BroadcastBlock.
+func RelayCause(err error) string { return cause(err) }
 
 // logRelay records the publication of a transaction. The log must not link this
 // node with its own transactions, so it only identifies those of the peers.
